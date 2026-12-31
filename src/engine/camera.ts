@@ -104,6 +104,33 @@ export class CameraController {
     this.zoomAt(factor, viewW / 2, viewH / 2, viewW, viewH);
   }
 
+  /**
+   * Immediate 1:1 two-finger pinch zoom & midpoint pan for touchscreens.
+   */
+  pinchZoomAt(
+    factor: number,
+    midScreenX: number,
+    midScreenY: number,
+    panDxPx: number,
+    panDyPx: number,
+    viewW: number,
+    viewH: number,
+  ) {
+    const prevMidX = midScreenX - panDxPx;
+    const prevMidY = midScreenY - panDyPx;
+    const worldUnderPrevMid = this.screenToWorld(prevMidX, prevMidY, viewW, viewH);
+    const nextZoom = this.clampZoom(this.zoom * factor);
+    const nextX = worldUnderPrevMid.x - (midScreenX - viewW / 2) / nextZoom;
+    const nextY = worldUnderPrevMid.y - (midScreenY - viewH / 2) / nextZoom;
+    const clamped = this.clampCenter(nextX, nextY);
+    this.zoom = nextZoom;
+    this.targetZoom = nextZoom;
+    this.x = clamped.x;
+    this.y = clamped.y;
+    this.targetX = clamped.x;
+    this.targetY = clamped.y;
+  }
+
   update(dt: number) {
     const smoothing = WORLD_CONFIG.camera.smoothingRate;
     const alpha = 1 - Math.exp(-smoothing * dt);

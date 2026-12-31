@@ -63,7 +63,7 @@ export function GraphicsModeSelector({
               disabled={disabled}
               aria-pressed={active}
               onClick={() => handleGlobalMode(mode.id)}
-              className="sd-chamfer-sm flex items-center justify-between gap-1.5 border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap"
+              className="sd-chamfer-sm flex min-h-[42px] items-center justify-between gap-1.5 border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap sm:min-h-0"
               style={{
                 backgroundColor: active
                   ? 'var(--sd-accent)'
@@ -124,7 +124,7 @@ export function GraphicsModeSelector({
               aria-label="Fighter jets graphics mode override"
               value={value.jetsOverride ?? 'auto'}
               onChange={(e) => handleCategoryOverride('jetsOverride', e.target.value)}
-              className="sd-mono h-7 border px-2 text-[11px] font-semibold focus-visible:outline-2"
+              className="sd-mono min-h-[40px] border px-2 text-[11px] font-semibold focus-visible:outline-2 sm:h-7 sm:min-h-0"
               style={{
                 backgroundColor: 'var(--sd-bg)',
                 borderColor: 'var(--sd-border)',
@@ -151,7 +151,7 @@ export function GraphicsModeSelector({
             aria-label="Buildings graphics mode override"
             value={value.buildingsOverride ?? 'auto'}
             onChange={(e) => handleCategoryOverride('buildingsOverride', e.target.value)}
-            className="sd-mono h-7 border px-2 text-[11px] font-semibold focus-visible:outline-2"
+            className="sd-mono min-h-[40px] border px-2 text-[11px] font-semibold focus-visible:outline-2 sm:h-7 sm:min-h-0"
             style={{
               backgroundColor: 'var(--sd-bg)',
               borderColor: 'var(--sd-border)',

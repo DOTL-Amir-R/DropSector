@@ -1,4 +1,4 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { Barlow_Condensed, JetBrains_Mono, Manrope } from 'next/font/google';
 import { ThemeProvider } from '@/src/components/ThemeProvider';
 import './globals.css';
@@ -40,6 +40,12 @@ export const metadata: Metadata = {
     description:
       'A fast-paced territory capture game with procedural coastlines, AI rivals, air wings, and ballistic artillery.',
   },
+};
+
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  viewportFit: 'cover',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

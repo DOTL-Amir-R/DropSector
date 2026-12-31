@@ -78,13 +78,20 @@ export function SegmentTrayPiece({
       aria-label={`Border ${line.code}, ${statusText}`}
       onPointerDown={(e) => {
         if (disabled) return;
+        if (e.pointerType === 'touch') {
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore if pointer already released
+          }
+        }
         onPointerDown(e, slot.lineIndex);
       }}
       onClick={(e) => {
         if (disabled) return;
         onClickSelect(slot.lineIndex, e.clientX, e.clientY);
       }}
-      className="sd-chamfer-sm group relative flex flex-col justify-between border p-1.5 text-left transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 active:scale-[0.98] disabled:cursor-not-allowed"
+      className="sd-chamfer-sm group relative flex min-h-[54px] touch-none select-none flex-col justify-between border p-1.5 text-left transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 active:scale-[0.98] disabled:cursor-not-allowed lg:min-h-[62px]"
       style={{
         backgroundColor: slot.isSelected
           ? 'var(--sd-accent-soft)'
@@ -97,14 +104,14 @@ export function SegmentTrayPiece({
       }}
     >
       {/* Top row: border code + selected badge + rival race pips + placed check */}
-      <div className="flex w-full items-center justify-between gap-1">
+      <div className="flex w-full items-center justify-between gap-0.5">
         <span
-          className="sd-mono text-[10.5px] font-semibold"
+          className="sd-mono text-[10px] font-semibold lg:text-[10.5px]"
           style={{ color: slot.isSelected ? playerColorHex : 'var(--sd-text-muted)' }}
         >
           {line.code}
         </span>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5 lg:gap-1">
           {slot.isSelected && !isPlaced && !isSubCaptured && (
             <span
               className="sd-mono text-[9px] font-bold tracking-tight"
@@ -126,7 +133,7 @@ export function SegmentTrayPiece({
               className="sd-mono flex items-center gap-0.5 text-[9px] font-bold tracking-tight"
               style={{ color: playerColorHex }}
             >
-              LOCKED
+              <span className="hidden lg:inline">LOCKED</span>
               <Check className="h-3 w-3 shrink-0 stroke-[3]" style={{ color: playerColorHex }} />
             </span>
           )}
@@ -134,7 +141,7 @@ export function SegmentTrayPiece({
       </div>
 
       {/* Irregular border line SVG silhouette */}
-      <div className="relative flex h-[48px] w-full items-center justify-center">
+      <div className="relative flex h-[36px] w-full items-center justify-center lg:h-[48px]">
         <svg viewBox={`0 0 ${vbW} ${vbH}`} className="h-full w-full overflow-visible" aria-hidden="true">
           <path
             d={pathD}

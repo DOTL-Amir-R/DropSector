@@ -32,6 +32,10 @@ export interface GameFeatures {
 export interface GameConfig {
   matchDurationSec: number;
   features: GameFeatures;
+  input: {
+    dragThresholdPx: number;
+    touchDragOffsetYPx: number;
+  };
   rosterRange: { min: number; max: number; defaultCount: number };
   accuracy: {
     maxErrorDistancePx: number;
@@ -103,6 +107,10 @@ export const GAME_CONFIG: GameConfig = {
   matchDurationSec: 300,
   features: {
     enableAirportsAndJets: false,
+  },
+  input: {
+    dragThresholdPx: 6,
+    touchDragOffsetYPx: 56,
   },
   rosterRange: { min: 2, max: 4, defaultCount: 3 },
   accuracy: {

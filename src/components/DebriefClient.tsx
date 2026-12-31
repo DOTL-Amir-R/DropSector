@@ -89,7 +89,7 @@ export function DebriefClient() {
           <div className="flex items-center gap-3">
             {isVictory && <Trophy className="h-9 w-9 shrink-0" style={{ color: outcomeColor }} />}
             <h1
-              className="sd-display text-6xl font-bold leading-none sm:text-7xl"
+              className="sd-display text-5xl font-bold leading-none sm:text-7xl"
               style={{ color: outcomeColor }}
             >
               {outcomeLabel}
@@ -194,7 +194,7 @@ export function DebriefClient() {
           <Link
             href="/play?autostart=1"
             data-start="true"
-            className="sd-chamfer-sm sd-display flex flex-1 items-center justify-center gap-2 px-6 py-3 text-xl font-bold transition-transform hover:opacity-95 sm:flex-initial active:scale-[0.98]"
+            className="sd-chamfer-sm sd-display flex min-h-[48px] flex-1 items-center justify-center gap-2 px-6 py-3 text-xl font-bold transition-transform hover:opacity-95 sm:flex-initial active:scale-[0.98]"
             style={{
               backgroundColor: 'var(--sd-accent)',
               color: 'var(--sd-accent-text)',
@@ -205,7 +205,7 @@ export function DebriefClient() {
           </Link>
           <Link
             href="/"
-            className="sd-chamfer-sm flex items-center justify-center gap-2 border px-6 py-3 text-sm font-semibold transition-colors hover:opacity-90"
+            className="sd-chamfer-sm flex min-h-[48px] flex-1 items-center justify-center gap-2 border px-6 py-3 text-sm font-semibold transition-colors hover:opacity-90 sm:flex-initial"
             style={{
               backgroundColor: 'var(--sd-surface)',
               borderColor: 'var(--sd-border-strong)',

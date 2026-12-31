@@ -93,7 +93,7 @@ export const WORLD_CONFIG: WorldConfig = {
   subSectorCountRange: [3, 7],
   borderLineCountRange: [4, 8],
   camera: {
-    minZoomFloor: 0.25,
+    minZoomFloor: 0.12,
     maxZoom: 2.6,
     wheelZoomStep: 0.14,
     buttonZoomStep: 0.28,

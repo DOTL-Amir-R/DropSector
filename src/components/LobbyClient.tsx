@@ -133,12 +133,12 @@ export function LobbyClient() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleToggleMute}
               aria-label={config.muted ? 'Unmute audio' : 'Mute audio'}
-              className="sd-chamfer-sm flex h-10 w-10 items-center justify-center border transition-colors hover:opacity-85"
+              className="sd-chamfer-sm flex h-11 w-11 items-center justify-center border transition-colors hover:opacity-85 sm:h-10 sm:w-10"
               style={{
                 backgroundColor: 'var(--sd-surface)',
                 borderColor: 'var(--sd-border)',
@@ -149,7 +149,7 @@ export function LobbyClient() {
             </button>
             <Link
               href="/customize"
-              className="sd-chamfer-sm flex h-10 items-center gap-2 border px-4 text-sm font-semibold transition-colors hover:opacity-90 whitespace-nowrap"
+              className="sd-chamfer-sm flex min-h-[44px] items-center gap-2 border px-4 text-sm font-semibold transition-colors hover:opacity-90 whitespace-nowrap sm:min-h-[40px]"
               style={{
                 backgroundColor: 'var(--sd-surface)',
                 borderColor: 'var(--sd-border-strong)',
@@ -162,7 +162,7 @@ export function LobbyClient() {
             <Link
               href="/play?autostart=1"
               data-start="true"
-              className="sd-chamfer-sm sd-display flex h-10 items-center gap-2 px-6 text-xl font-bold transition-transform hover:opacity-95 whitespace-nowrap active:scale-[0.98]"
+              className="sd-chamfer-sm sd-display flex min-h-[44px] items-center gap-2 px-6 text-xl font-bold transition-transform hover:opacity-95 whitespace-nowrap active:scale-[0.98] sm:min-h-[40px]"
               style={{
                 backgroundColor: 'var(--sd-accent)',
                 color: 'var(--sd-accent-text)',
@@ -200,7 +200,7 @@ export function LobbyClient() {
                       title={m.summary}
                       onClick={() => handleMode(m.id)}
                       aria-pressed={active}
-                      className="sd-chamfer-sm flex items-center justify-between gap-2 border px-3.5 py-2.5 text-left transition-colors whitespace-nowrap"
+                      className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-2 border px-3.5 py-2.5 text-left transition-colors whitespace-nowrap"
                       style={{
                         backgroundColor: active ? 'var(--sd-accent)' : 'var(--sd-surface-alt)',
                         borderColor: active ? 'var(--sd-accent)' : 'var(--sd-border)',
@@ -269,7 +269,7 @@ export function LobbyClient() {
                       title={m.description}
                       onClick={() => handleMap(m.id)}
                       aria-pressed={active}
-                      className="sd-chamfer-sm flex items-center justify-between gap-2 border px-3 py-2 text-left transition-colors whitespace-nowrap"
+                      className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-2 border px-3 py-2 text-left transition-colors whitespace-nowrap"
                       style={{
                         backgroundColor: active ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
                         borderColor: active ? 'var(--sd-accent)' : 'var(--sd-border)',
@@ -340,7 +340,7 @@ export function LobbyClient() {
                               type: slot.type === 'human' ? 'ai' : 'human',
                             })
                           }
-                          className="sd-mono flex items-center gap-1 border px-2 py-1 text-[11px] font-bold uppercase transition-colors disabled:opacity-75 whitespace-nowrap"
+                          className="sd-mono flex min-h-[38px] items-center gap-1 border px-2.5 py-1 text-[11px] font-bold uppercase transition-colors disabled:opacity-75 whitespace-nowrap sm:min-h-[28px] sm:px-2"
                           style={{
                             backgroundColor:
                               slot.type === 'human' ? slot.colorHex : 'var(--sd-bg)',
@@ -365,7 +365,7 @@ export function LobbyClient() {
                           onChange={(e) =>
                             sessionStore.updateRosterSlot(slot.id, { name: e.target.value })
                           }
-                          className="sd-mono h-7 min-w-[110px] flex-1 border px-2 text-xs font-semibold uppercase focus-visible:outline-2"
+                          className="sd-mono h-9 min-w-[110px] flex-1 border px-2 text-xs font-semibold uppercase focus-visible:outline-2 sm:h-7"
                           style={{
                             backgroundColor: 'var(--sd-bg)',
                             borderColor: 'var(--sd-border)',
@@ -384,7 +384,7 @@ export function LobbyClient() {
                                 difficulty: e.target.value as DifficultyId,
                               })
                             }
-                            className="sd-mono h-7 border px-2 text-[11px] font-semibold focus-visible:outline-2"
+                            className="sd-mono h-9 border px-2 text-[11px] font-semibold focus-visible:outline-2 sm:h-7"
                             style={{
                               backgroundColor: 'var(--sd-bg)',
                               borderColor: 'var(--sd-border)',
@@ -406,7 +406,7 @@ export function LobbyClient() {
                           aria-label={`Remove slot ${slot.name}`}
                           disabled={!canRemoveSlot}
                           onClick={() => sessionStore.removeRosterSlot(slot.id)}
-                          className="flex h-7 w-7 items-center justify-center border transition-colors hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-30"
+                          className="flex h-9 w-9 items-center justify-center border transition-colors hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-30 sm:h-7 sm:w-7"
                           style={{
                             backgroundColor: 'var(--sd-bg)',
                             borderColor: 'var(--sd-border)',
@@ -418,7 +418,7 @@ export function LobbyClient() {
                       </div>
 
                       {/* Color palette swatches */}
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="sd-mono mr-1 text-[10px] uppercase" style={{ color: 'var(--sd-text-muted)' }}>
                           Color:
                         </span>
@@ -433,7 +433,7 @@ export function LobbyClient() {
                               onClick={() =>
                                 sessionStore.updateRosterSlot(slot.id, { colorHex: c.hex })
                               }
-                              className="h-5 w-5 transition-transform hover:scale-110"
+                              className="h-7 w-7 transition-transform hover:scale-110 sm:h-5 sm:w-5"
                               style={{
                                 backgroundColor: c.hex,
                                 border: selected
@@ -456,7 +456,7 @@ export function LobbyClient() {
           {/* Right: Live 4-Island Archipelago Preview */}
           <div className="flex flex-col lg:col-span-6">
             <div
-              className="sd-chamfer flex min-h-[420px] flex-1 flex-col overflow-hidden border lg:min-h-[580px]"
+              className="sd-chamfer flex min-h-[260px] flex-1 flex-col overflow-hidden border sm:min-h-[400px] lg:min-h-[580px]"
               style={{ borderColor: 'var(--sd-border)' }}
             >
               <ArchipelagoPreview

@@ -5,9 +5,13 @@ import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ArrowLeft,
+  ChevronDown,
+  ChevronUp,
   Crosshair,
   Globe,
   Home,
+  Layers,
+  Map as MapIcon,
   Minus,
   Pause,
   Plane,
@@ -17,9 +21,11 @@ import {
   Shield,
   Sparkles,
   Timer,
+  Trophy,
   Volume2,
   VolumeX,
   Wrench,
+  X,
   Zap,
 } from 'lucide-react';
 import { COMBAT_CONFIG } from '@/src/config/combatConfig';
@@ -31,6 +37,8 @@ import { soundEngine } from '@/src/engine/sound';
 import type { MatchSummary } from '@/src/engine/types';
 import { sessionStore } from '@/src/store/sessionStore';
 import { SegmentTrayPiece } from './SegmentTrayPiece';
+
+type MobileTabId = 'borders' | 'ops' | 'chunks' | 'ranks';
 
 function getAbilityIcon(id: AbilityId) {
   switch (id) {
@@ -54,9 +62,37 @@ export function WarTableClient() {
   const router = useRouter();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const initializedRef = useRef(false);
-  const pointerDraggedRef = useRef(false);
-  const isPanningRef = useRef(false);
-  const downOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Desktop mouse pan & tray drag tracking
+  const mousePanRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    button: number;
+  } | null>(null);
+  const trayDragPointerRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    startX: number;
+    startY: number;
+    dragged: boolean;
+  } | null>(null);
+  const trayClickSuppressedRef = useRef(false);
+
+  // Mobile multi-touch canvas pan + pinch-zoom tracking
+  const canvasPointersRef = useRef<
+    Map<
+      number,
+      { x: number; y: number; startX: number; startY: number; pointerType: string }
+    >
+  >(new Map());
+  const pinchPrevRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
+  const canvasTouchGestureRef = useRef<'none' | 'pan' | 'pinch'>('none');
+  const lastTouchHandledMsRef = useRef(0);
+
+  // Minimal UI-only state for the mobile bottom thumb dock
+  const [mobileTab, setMobileTab] = useState<MobileTabId>('borders');
+  const [mobileDockOpen, setMobileDockOpen] = useState(true);
 
   const session = useSyncExternalStore(
     sessionStore.subscribe,
@@ -88,6 +124,19 @@ export function WarTableClient() {
       router.push('/debrief');
     },
     [router],
+  );
+
+  const handleCanvasAction = useCallback(
+    (clientX: number, clientY: number) => {
+      const prevSubId = engine.getSnapshot().selectedSubSector?.id ?? null;
+      engine.handleCanvasClick(clientX, clientY);
+      const nextSub = engine.getSnapshot().selectedSubSector;
+      if (nextSub && nextSub.id !== prevSubId) {
+        setMobileTab('borders');
+        setMobileDockOpen(true);
+      }
+    },
+    [engine],
   );
 
   useEffect(() => {
@@ -124,45 +173,149 @@ export function WarTableClient() {
   }, [engine, session.config.themeId, session.config.graphics, session.config.muted]);
 
   useEffect(() => {
+    const getCanvasRect = () => canvasRef.current?.getBoundingClientRect() ?? null;
+
+    const isInsideRect = (rect: DOMRect | null, x: number, y: number) =>
+      Boolean(rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom);
+
     const onMove = (e: PointerEvent) => {
-      if (downOriginRef.current) {
-        const dist = Math.hypot(
-          e.clientX - downOriginRef.current.x,
-          e.clientY - downOriginRef.current.y,
-        );
-        if (dist > 6) {
-          pointerDraggedRef.current = true;
+      // 1. Active tray drag (mouse or touch with vertical lift offset)
+      const trayDrag = trayDragPointerRef.current;
+      if (trayDrag && e.pointerId === trayDrag.pointerId) {
+        const dist = Math.hypot(e.clientX - trayDrag.startX, e.clientY - trayDrag.startY);
+        if (dist > GAME_CONFIG.input.dragThresholdPx) {
+          trayDrag.dragged = true;
           engine.promoteLineDrag();
         }
+        const isTouch = trayDrag.pointerType === 'touch';
+        if (isTouch && trayDrag.dragged) {
+          const liftedY = Math.max(4, e.clientY - GAME_CONFIG.input.touchDragOffsetYPx);
+          engine.handlePointerMove(e.clientX, liftedY, { x: e.clientX, y: e.clientY });
+        } else {
+          engine.handlePointerMove(e.clientX, e.clientY);
+        }
+        return;
       }
-      engine.handlePointerMove(e.clientX, e.clientY);
-    };
 
-    const onUp = (e: PointerEvent) => {
-      if (isPanningRef.current) {
-        const downPt = downOriginRef.current;
-        const movedDist = downPt ? Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y) : 99;
-        isPanningRef.current = false;
-        engine.endCameraPan();
-        // Short right-click clears active cursor line preview / armed targeting
-        if (e.button === 2 && movedDist <= 6) {
-          engine.cancelSelection();
+      // 2. Desktop right/middle mouse camera pan
+      if (mousePanRef.current && e.pointerId === mousePanRef.current.pointerId) {
+        engine.handlePointerMove(e.clientX, e.clientY);
+        return;
+      }
+
+      // 3. Touch/Pen canvas multi-pointer pan & 2-finger pinch-zoom
+      if (canvasPointersRef.current.has(e.pointerId)) {
+        const tracked = canvasPointersRef.current.get(e.pointerId)!;
+        tracked.x = e.clientX;
+        tracked.y = e.clientY;
+
+        if (canvasPointersRef.current.size >= 2) {
+          const pts = Array.from(canvasPointersRef.current.values());
+          const p0 = pts[0];
+          const p1 = pts[1];
+          const dist = Math.max(12, Math.hypot(p1.x - p0.x, p1.y - p0.y));
+          const midX = (p0.x + p1.x) / 2;
+          const midY = (p0.y + p1.y) / 2;
+          if (pinchPrevRef.current) {
+            const factor = dist / Math.max(12, pinchPrevRef.current.dist);
+            const panDx = midX - pinchPrevRef.current.midX;
+            const panDy = midY - pinchPrevRef.current.midY;
+            engine.handlePinchZoom(factor, midX, midY, panDx, panDy);
+          }
+          pinchPrevRef.current = { dist, midX, midY };
+          canvasTouchGestureRef.current = 'pinch';
+          return;
+        }
+
+        if (canvasPointersRef.current.size === 1) {
+          if (canvasTouchGestureRef.current === 'none') {
+            const moved = Math.hypot(e.clientX - tracked.startX, e.clientY - tracked.startY);
+            if (moved > 8) {
+              canvasTouchGestureRef.current = 'pan';
+              engine.beginCameraPan(tracked.startX, tracked.startY);
+              engine.handlePointerMove(e.clientX, e.clientY);
+            }
+          } else if (canvasTouchGestureRef.current === 'pan') {
+            engine.handlePointerMove(e.clientX, e.clientY);
+          }
+          return;
         }
       }
-      const canvas = canvasRef.current;
-      let insideCanvas = false;
-      if (canvas) {
-        const rect = canvas.getBoundingClientRect();
-        insideCanvas =
-          e.clientX >= rect.left &&
-          e.clientX <= rect.right &&
-          e.clientY >= rect.top &&
-          e.clientY <= rect.bottom;
+
+      // 4. Desktop hover cursor preview
+      if (e.pointerType === 'mouse') {
+        engine.handlePointerMove(e.clientX, e.clientY);
       }
-      if (pointerDraggedRef.current) {
-        engine.handlePointerUp(e.clientX, e.clientY, insideCanvas);
+    };
+
+    const onUpOrCancel = (e: PointerEvent) => {
+      const cancelled = e.type === 'pointercancel';
+
+      // 1. Finish tray drag / tap
+      const trayDrag = trayDragPointerRef.current;
+      if (trayDrag && e.pointerId === trayDrag.pointerId) {
+        trayDragPointerRef.current = null;
+        if (cancelled) {
+          if (trayDrag.dragged) engine.cancelSelection();
+          engine.clearPointer();
+          return;
+        }
+        const isTouch = trayDrag.pointerType === 'touch';
+        if (trayDrag.dragged) {
+          const dropY = isTouch
+            ? Math.max(4, e.clientY - GAME_CONFIG.input.touchDragOffsetYPx)
+            : e.clientY;
+          const insideCanvas = isInsideRect(getCanvasRect(), e.clientX, dropY);
+          engine.handlePointerUp(e.clientX, dropY, insideCanvas);
+          if (isTouch) engine.clearPointer();
+        } else if (isTouch) {
+          engine.clearPointer();
+        }
+        return;
       }
-      downOriginRef.current = null;
+
+      // 2. Finish desktop right/middle mouse pan
+      if (mousePanRef.current && e.pointerId === mousePanRef.current.pointerId) {
+        const downPt = mousePanRef.current;
+        const movedDist = Math.hypot(e.clientX - downPt.startX, e.clientY - downPt.startY);
+        mousePanRef.current = null;
+        engine.endCameraPan();
+        if (!cancelled && downPt.button === 2 && movedDist <= 6) {
+          engine.cancelSelection();
+        }
+        return;
+      }
+
+      // 3. Finish touch/pen canvas tap, pan, or pinch
+      if (canvasPointersRef.current.has(e.pointerId)) {
+        const isSingleTap =
+          !cancelled &&
+          canvasPointersRef.current.size === 1 &&
+          canvasTouchGestureRef.current === 'none';
+
+        canvasPointersRef.current.delete(e.pointerId);
+        if (canvasPointersRef.current.size < 2) {
+          pinchPrevRef.current = null;
+        }
+
+        if (canvasPointersRef.current.size === 0) {
+          const prevGesture = canvasTouchGestureRef.current;
+          canvasTouchGestureRef.current = 'none';
+          engine.endCameraPan();
+          lastTouchHandledMsRef.current = performance.now();
+
+          if (isSingleTap && prevGesture === 'none') {
+            handleCanvasAction(e.clientX, e.clientY);
+          }
+          engine.clearPointer();
+        } else if (canvasPointersRef.current.size === 1) {
+          // One finger remains after lifting second finger of a pinch
+          const remaining = Array.from(canvasPointersRef.current.values())[0];
+          remaining.startX = remaining.x;
+          remaining.startY = remaining.y;
+          canvasTouchGestureRef.current = 'pinch';
+        }
+      }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -184,7 +337,6 @@ export function WarTableClient() {
         e.key === 'ArrowRight'
       ) {
         engine.setPanKey(e.key, true);
-        // Prevent arrow keys scrolling viewport
         if (e.key.startsWith('Arrow')) e.preventDefault();
         return;
       }
@@ -218,21 +370,17 @@ export function WarTableClient() {
         engine.restartMatch();
         return;
       }
-      // Chunk quick-jump hotkeys: 1–4 focus chunks, 0 = overview
       if (e.key === '0') engine.showOverview();
       if (e.key === '1') engine.focusChunk(0);
       if (e.key === '2') engine.focusChunk(1);
       if (e.key === '3') engine.focusChunk(2);
       if (e.key === '4') engine.focusChunk(3);
-      // Support hotkeys: Q / F / E / H (W reserved for panning)
       if (e.key === 'q' || e.key === 'Q') engine.triggerAbility('artillery-strike');
       if (e.key === 'f' || e.key === 'F') engine.triggerAbility('emp-jammer');
       if (e.key === 'e' || e.key === 'E') engine.triggerAbility('sector-snap');
       if (e.key === 'h' || e.key === 'H') engine.toggleRepairMode();
-      // Zoom shortcuts
       if (e.key === '=' || e.key === '+') engine.zoomIn();
       if (e.key === '-') engine.zoomOut();
-      // Air Wing hotkeys (active only when enableAirportsAndJets is enabled)
       if (engine.getSnapshot().airportsAndJetsEnabled) {
         if (e.key === 'b' || e.key === 'B') engine.toggleAirportPlacement();
         if (e.key === 'z' || e.key === 'Z') {
@@ -252,38 +400,48 @@ export function WarTableClient() {
     };
 
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', onUpOrCancel);
+    window.addEventListener('pointercancel', onUpOrCancel);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     return () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', onUpOrCancel);
+      window.removeEventListener('pointercancel', onUpOrCancel);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [engine]);
-
-  const pointerDownHandledRef = useRef(false);
+  }, [engine, handleCanvasAction]);
 
   const handleTrayPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>, lineIndex: number) => {
-      if (e.button !== 0) return;
-      downOriginRef.current = { x: e.clientX, y: e.clientY };
-      pointerDraggedRef.current = false;
-      pointerDownHandledRef.current = true;
-      engine.beginLineFromTray(lineIndex, e.clientX, e.clientY, false);
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      trayDragPointerRef.current = {
+        pointerId: e.pointerId,
+        pointerType: e.pointerType,
+        startX: e.clientX,
+        startY: e.clientY,
+        dragged: false,
+      };
+      trayClickSuppressedRef.current = true;
+      engine.beginLineFromTray(
+        lineIndex,
+        e.clientX,
+        e.clientY,
+        false,
+        e.pointerType === 'touch',
+      );
     },
     [engine],
   );
 
   const handleTrayClick = useCallback(
     (lineIndex: number, clientX: number, clientY: number) => {
-      if (pointerDownHandledRef.current) {
-        pointerDownHandledRef.current = false;
-        pointerDraggedRef.current = false;
+      if (trayClickSuppressedRef.current) {
+        trayClickSuppressedRef.current = false;
         return;
       }
-      engine.beginLineFromTray(lineIndex, clientX, clientY, false);
+      engine.beginLineFromTray(lineIndex, clientX, clientY, false, false);
     },
     [engine],
   );
@@ -297,548 +455,896 @@ export function WarTableClient() {
   const countdownText = formatCountdown(snapshot.remainingSec);
   const timerUrgent = snapshot.remainingSec <= 10;
   const timerWarning = snapshot.remainingSec <= 30 && !timerUrgent;
+  const hasArmedMode =
+    artilleryArmed ||
+    snapshot.repairArmed ||
+    snapshot.airportPlacementArmed ||
+    snapshot.aimingAircraftId !== null ||
+    snapshot.selectedLine !== null;
 
   return (
     <div
-      className="flex h-screen w-screen flex-col overflow-hidden lg:flex-row"
+      className="flex h-[100dvh] w-screen flex-col overflow-hidden lg:flex-row"
       style={{ backgroundColor: 'var(--sd-bg)', color: 'var(--sd-text)' }}
     >
-      {/* Left Tactical Sidebar */}
-      <aside
-        className="flex w-full shrink-0 flex-col gap-2 overflow-y-auto border-b p-2.5 lg:h-full lg:w-[344px] lg:border-r lg:border-b-0"
+      {/* Mobile Compact Top HUD (< lg) */}
+      <header
+        className="order-1 flex h-12 shrink-0 items-center justify-between gap-2 border-b px-2 lg:hidden"
         style={{
           backgroundColor: 'var(--sd-surface)',
           borderColor: 'var(--sd-border)',
         }}
       >
-        {/* Top utility bar */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <span className="sd-display block truncate text-2xl font-bold leading-none">
-              {snapshot.mapName.toUpperCase()}
-            </span>
-            <span className="sd-mono text-[10.5px]" style={{ color: 'var(--sd-text-muted)' }}>
-              Seed #{snapshot.worldSeed} · {snapshot.capturedCount}/{snapshot.totalSubSectors} captured
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-label="Return to Lobby"
+            onClick={() => {
+              engine.detachCanvas();
+              router.push('/');
+            }}
+            className="sd-chamfer-sm flex h-9 w-9 shrink-0 items-center justify-center border"
+            style={{
+              backgroundColor: 'var(--sd-surface-alt)',
+              borderColor: 'var(--sd-border-strong)',
+              color: 'var(--sd-text)',
+            }}
+          >
+            <Home className="h-4 w-4" />
+          </button>
+
+          {snapshot.cameraFocusLevel === 'subSector' ? (
             <button
               type="button"
-              tabIndex={-1}
-              aria-label={session.config.muted ? 'Unmute audio' : 'Mute audio'}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                sessionStore.updateConfig({ muted: !session.config.muted });
-              }}
-              className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
+              onClick={() => engine.backToIsland()}
+              className="sd-chamfer-sm sd-mono flex h-9 shrink-0 items-center gap-1 border px-2 text-[11px] font-bold whitespace-nowrap"
               style={{
                 backgroundColor: 'var(--sd-surface-alt)',
-                borderColor: 'var(--sd-border)',
+                borderColor: 'var(--sd-border-strong)',
                 color: 'var(--sd-text)',
               }}
             >
-              {session.config.muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+              <ArrowLeft className="h-3.5 w-3.5" />
+              ISLAND
             </button>
+          ) : snapshot.cameraFocusLevel === 'island' ? (
             <button
               type="button"
-              tabIndex={-1}
-              aria-label="Restart match"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                engine.restartMatch();
-              }}
-              className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
+              onClick={() => engine.showOverview()}
+              className="sd-chamfer-sm sd-mono flex h-9 shrink-0 items-center gap-1 border px-2 text-[11px] font-bold whitespace-nowrap"
               style={{
                 backgroundColor: 'var(--sd-surface-alt)',
-                borderColor: 'var(--sd-border)',
-                color: 'var(--sd-text)',
+                borderColor: 'var(--sd-accent-border)',
+                color: 'var(--sd-accent)',
               }}
             >
-              <RotateCcw className="h-3.5 w-3.5" />
+              <Globe className="h-3.5 w-3.5" />
+              MAP
             </button>
-            <button
-              type="button"
-              tabIndex={-1}
-              aria-label={snapshot.phase === 'paused' ? 'Resume match' : 'Pause match'}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                engine.togglePause();
-              }}
-              className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
-              style={{
-                backgroundColor: 'var(--sd-surface-alt)',
-                borderColor: 'var(--sd-border)',
-                color: 'var(--sd-text)',
-              }}
-            >
-              {snapshot.phase === 'paused' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-            </button>
-          </div>
+          ) : null}
         </div>
 
-        {/* Multi-human switcher */}
-        {snapshot.humanFactions.length > 1 && (
-          <div className="flex flex-wrap gap-1.5" aria-label="Active human player">
-            {snapshot.humanFactions.map((h) => {
-              const active = h.id === snapshot.activeHumanFactionId;
-              return (
-                <button
-                  key={h.id}
-                  type="button"
-                  onClick={() => engine.setActiveHumanFaction(h.id)}
-                  className="sd-mono flex flex-1 items-center justify-center gap-1.5 border px-2 py-1 text-[11px] font-bold"
-                  style={{
-                    backgroundColor: active ? h.colorHex : 'var(--sd-bg)',
-                    borderColor: active ? h.colorHex : 'var(--sd-border)',
-                    color: active ? '#0B0F17' : 'var(--sd-text)',
-                  }}
-                >
-                  {h.callsign}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Click-to-Select Sub-Sector Border Line Puzzle Tray */}
-        <section className="flex flex-col gap-1.5" aria-label="Selected sub-sector border lines">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
-              {sel ? `${sel.chunkCode} · ${sel.code}` : 'No Sub-Sector Selected'}
-            </span>
-            <span className="sd-mono font-semibold" style={{ color: activeHuman?.colorHex ?? 'var(--sd-accent)' }}>
-              Streak ×{snapshot.streakMultiplier}
-            </span>
+        <div className="flex min-w-0 items-center gap-2">
+          <div
+            className="sd-chamfer-sm sd-mono flex h-8 items-center gap-1 border px-2 text-xs font-bold tabular-nums whitespace-nowrap"
+            style={{
+              backgroundColor: 'var(--sd-bg)',
+              borderColor: timerUrgent
+                ? 'var(--sd-danger)'
+                : timerWarning
+                  ? 'var(--sd-warning)'
+                  : 'var(--sd-border-strong)',
+              color: timerUrgent
+                ? 'var(--sd-danger)'
+                : timerWarning
+                  ? 'var(--sd-warning)'
+                  : 'var(--sd-text)',
+            }}
+          >
+            <Timer className="h-3.5 w-3.5 shrink-0" />
+            <span>{countdownText}</span>
           </div>
 
-          {sel ? (
-            <>
-              {/* Compact sub-sector status + building/owner info */}
-              <div
-                className="sd-chamfer-sm flex flex-col gap-1.5 border p-2"
+          {snapshot.mode === 'tactical' && (
+            <span
+              className="sd-mono text-xs font-bold tabular-nums whitespace-nowrap"
+              style={{ color: 'var(--sd-accent)' }}
+            >
+              {snapshot.requisition} REQ
+            </span>
+          )}
+
+          <span
+            className="sd-mono hidden text-[11px] tabular-nums sm:inline"
+            style={{ color: 'var(--sd-text-muted)' }}
+          >
+            {snapshot.capturedCount}/{snapshot.totalSubSectors}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-label={session.config.muted ? 'Unmute audio' : 'Mute audio'}
+            onClick={() => sessionStore.updateConfig({ muted: !session.config.muted })}
+            className="sd-chamfer-sm flex h-9 w-9 items-center justify-center border"
+            style={{
+              backgroundColor: 'var(--sd-surface-alt)',
+              borderColor: 'var(--sd-border)',
+              color: 'var(--sd-text)',
+            }}
+          >
+            {session.config.muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            type="button"
+            aria-label="Restart match"
+            onClick={() => engine.restartMatch()}
+            className="sd-chamfer-sm flex h-9 w-9 items-center justify-center border"
+            style={{
+              backgroundColor: 'var(--sd-surface-alt)',
+              borderColor: 'var(--sd-border)',
+              color: 'var(--sd-text)',
+            }}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label={snapshot.phase === 'paused' ? 'Resume match' : 'Pause match'}
+            onClick={() => engine.togglePause()}
+            className="sd-chamfer-sm flex h-9 w-9 items-center justify-center border"
+            style={{
+              backgroundColor: 'var(--sd-surface-alt)',
+              borderColor: 'var(--sd-border)',
+              color: 'var(--sd-text)',
+            }}
+          >
+            {snapshot.phase === 'paused' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+      </header>
+
+      {/* Left Tactical Sidebar on Desktop (lg:) / Bottom Thumb Dock on Mobile (< lg) */}
+      <aside
+        className="order-3 flex w-full shrink-0 flex-col border-t lg:order-1 lg:h-full lg:w-[344px] lg:gap-2 lg:overflow-y-auto lg:border-t-0 lg:border-r lg:p-2.5"
+        style={{
+          backgroundColor: 'var(--sd-surface)',
+          borderColor: 'var(--sd-border)',
+        }}
+      >
+        {/* Mobile Bottom Dock Tab Bar (< lg) */}
+        <div
+          className="flex h-11 shrink-0 items-stretch border-b px-1.5 lg:hidden"
+          style={{ borderColor: 'var(--sd-border)', backgroundColor: 'var(--sd-bg)' }}
+        >
+          <button
+            type="button"
+            data-testid="mobile-tab-borders"
+            onClick={() => {
+              setMobileTab('borders');
+              setMobileDockOpen(true);
+            }}
+            className="sd-mono flex flex-1 items-center justify-center gap-1.5 border-b-2 px-1 text-[11px] font-bold uppercase whitespace-nowrap"
+            style={{
+              borderColor: mobileTab === 'borders' && mobileDockOpen ? 'var(--sd-accent)' : 'transparent',
+              color: mobileTab === 'borders' && mobileDockOpen ? 'var(--sd-accent)' : 'var(--sd-text-muted)',
+            }}
+          >
+            <Layers className="h-3.5 w-3.5 shrink-0" />
+            <span>{sel ? sel.code : 'Borders'}</span>
+          </button>
+
+          {snapshot.mode === 'tactical' && (
+            <button
+              type="button"
+              data-testid="mobile-tab-ops"
+              onClick={() => {
+                setMobileTab('ops');
+                setMobileDockOpen(true);
+              }}
+              className="sd-mono flex flex-1 items-center justify-center gap-1.5 border-b-2 px-1 text-[11px] font-bold uppercase whitespace-nowrap"
+              style={{
+                borderColor: mobileTab === 'ops' && mobileDockOpen ? 'var(--sd-accent)' : 'transparent',
+                color: mobileTab === 'ops' && mobileDockOpen ? 'var(--sd-accent)' : 'var(--sd-text-muted)',
+              }}
+            >
+              <Crosshair className="h-3.5 w-3.5 shrink-0" />
+              <span>Ops</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="mobile-tab-chunks"
+            onClick={() => {
+              setMobileTab('chunks');
+              setMobileDockOpen(true);
+            }}
+            className="sd-mono flex flex-1 items-center justify-center gap-1.5 border-b-2 px-1 text-[11px] font-bold uppercase whitespace-nowrap"
+            style={{
+              borderColor: mobileTab === 'chunks' && mobileDockOpen ? 'var(--sd-accent)' : 'transparent',
+              color: mobileTab === 'chunks' && mobileDockOpen ? 'var(--sd-accent)' : 'var(--sd-text-muted)',
+            }}
+          >
+            <MapIcon className="h-3.5 w-3.5 shrink-0" />
+            <span>Chunks</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="mobile-tab-ranks"
+            onClick={() => {
+              setMobileTab('ranks');
+              setMobileDockOpen(true);
+            }}
+            className="sd-mono flex flex-1 items-center justify-center gap-1.5 border-b-2 px-1 text-[11px] font-bold uppercase whitespace-nowrap"
+            style={{
+              borderColor: mobileTab === 'ranks' && mobileDockOpen ? 'var(--sd-accent)' : 'transparent',
+              color: mobileTab === 'ranks' && mobileDockOpen ? 'var(--sd-accent)' : 'var(--sd-text-muted)',
+            }}
+          >
+            <Trophy className="h-3.5 w-3.5 shrink-0" />
+            <span>Ranks</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="mobile-dock-toggle"
+            aria-label={mobileDockOpen ? 'Collapse bottom panel' : 'Expand bottom panel'}
+            onClick={() => setMobileDockOpen((v) => !v)}
+            className="flex w-10 shrink-0 items-center justify-center"
+            style={{ color: 'var(--sd-text-muted)' }}
+          >
+            {mobileDockOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
+          </button>
+        </div>
+
+        {/* Scrollable Dock / Sidebar Content */}
+        <div
+          className={`${
+            mobileDockOpen ? 'flex max-h-[38dvh] overflow-y-auto p-2' : 'hidden'
+          } flex-col gap-2 lg:flex lg:max-h-none lg:flex-1 lg:overflow-visible lg:p-0`}
+        >
+          {/* Desktop Top Utility Bar */}
+          <div className="hidden items-center justify-between gap-2 lg:flex">
+            <div className="min-w-0">
+              <span className="sd-display block truncate text-2xl font-bold leading-none">
+                {snapshot.mapName.toUpperCase()}
+              </span>
+              <span className="sd-mono text-[10.5px]" style={{ color: 'var(--sd-text-muted)' }}>
+                Seed #{snapshot.worldSeed} · {snapshot.capturedCount}/{snapshot.totalSubSectors} captured
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={session.config.muted ? 'Unmute audio' : 'Mute audio'}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  sessionStore.updateConfig({ muted: !session.config.muted });
+                }}
+                className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
                 style={{
-                  backgroundColor: 'var(--sd-bg)',
-                  borderColor: sel.ownerColorHex ?? 'var(--sd-border)',
+                  backgroundColor: 'var(--sd-surface-alt)',
+                  borderColor: 'var(--sd-border)',
+                  color: 'var(--sd-text)',
                 }}
               >
-                <div className="flex items-center justify-between gap-2 text-[10.5px]">
-                  <span
-                    className="sd-mono font-bold"
-                    style={{ color: sel.ownerColorHex ?? 'var(--sd-text)' }}
+                {session.config.muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label="Restart match"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  engine.restartMatch();
+                }}
+                className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
+                style={{
+                  backgroundColor: 'var(--sd-surface-alt)',
+                  borderColor: 'var(--sd-border)',
+                  color: 'var(--sd-text)',
+                }}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={snapshot.phase === 'paused' ? 'Resume match' : 'Pause match'}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  engine.togglePause();
+                }}
+                className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
+                style={{
+                  backgroundColor: 'var(--sd-surface-alt)',
+                  borderColor: 'var(--sd-border)',
+                  color: 'var(--sd-text)',
+                }}
+              >
+                {snapshot.phase === 'paused' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          </div>
+
+          {/* Multi-human switcher */}
+          {snapshot.humanFactions.length > 1 && (
+            <div
+              className={`${
+                mobileTab === 'borders' || mobileTab === 'ranks' ? 'flex' : 'hidden lg:flex'
+              } flex-wrap gap-1.5`}
+              aria-label="Active human player"
+            >
+              {snapshot.humanFactions.map((h) => {
+                const active = h.id === snapshot.activeHumanFactionId;
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    onClick={() => engine.setActiveHumanFaction(h.id)}
+                    className="sd-mono flex min-h-[36px] flex-1 items-center justify-center gap-1.5 border px-2 py-1 text-[11px] font-bold lg:min-h-0"
+                    style={{
+                      backgroundColor: active ? h.colorHex : 'var(--sd-bg)',
+                      borderColor: active ? h.colorHex : 'var(--sd-border)',
+                      color: active ? '#0B0F17' : 'var(--sd-text)',
+                    }}
                   >
-                    {sel.ownerCallsign
-                      ? `${sel.ownerCallsign} · ${Math.ceil(sel.hp)}/${sel.maxHp} HP`
-                      : `SPEED-RACE · ${sel.borderCount} LINES`}
-                  </span>
-                  {sel.buildingCode && (
+                    {h.callsign}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Sub-Sector Border Line Puzzle Tray */}
+          <section
+            className={`${mobileTab === 'borders' ? 'flex' : 'hidden lg:flex'} flex-col gap-1.5`}
+            aria-label="Selected sub-sector border lines"
+          >
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
+                {sel ? `${sel.chunkCode} · ${sel.code}` : 'No Sub-Sector Selected'}
+              </span>
+              <span className="sd-mono font-semibold" style={{ color: activeHuman?.colorHex ?? 'var(--sd-accent)' }}>
+                Streak ×{snapshot.streakMultiplier}
+              </span>
+            </div>
+
+            {sel ? (
+              <>
+                <div
+                  className="sd-chamfer-sm flex flex-col gap-1 border p-1.5 lg:gap-1.5 lg:p-2"
+                  style={{
+                    backgroundColor: 'var(--sd-bg)',
+                    borderColor: sel.ownerColorHex ?? 'var(--sd-border)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
                     <span
                       className="sd-mono font-bold"
-                      style={{ color: sel.buildingAccentHex ?? 'var(--sd-accent)' }}
-                      title={sel.buildingName ?? undefined}
+                      style={{ color: sel.ownerColorHex ?? 'var(--sd-text)' }}
                     >
-                      {sel.buildingCode}
+                      {sel.ownerCallsign
+                        ? `${sel.ownerCallsign} · ${Math.ceil(sel.hp)}/${sel.maxHp} HP`
+                        : `SPEED-RACE · ${sel.borderCount} LINES`}
                     </span>
+                    {sel.buildingCode && (
+                      <span
+                        className="sd-mono font-bold"
+                        style={{ color: sel.buildingAccentHex ?? 'var(--sd-accent)' }}
+                        title={sel.buildingName ?? undefined}
+                      >
+                        {sel.buildingCode}
+                      </span>
+                    )}
+                  </div>
+
+                  {!sel.ownerId && (
+                    <div className="flex flex-col gap-1" data-testid="race-progress-bars">
+                      {sel.raceProgress.map((entry) => (
+                        <div key={entry.factionId} className="flex items-center gap-2">
+                          <span
+                            className="sd-mono w-10 truncate text-[9.5px] font-bold"
+                            style={{ color: entry.colorHex }}
+                          >
+                            {entry.isHuman ? 'YOU' : entry.callsign.slice(0, 3)}
+                          </span>
+                          <div
+                            className="h-1.5 flex-1 overflow-hidden"
+                            style={{ backgroundColor: 'rgba(148,163,184,0.16)' }}
+                          >
+                            <div
+                              className="h-full transition-all duration-150"
+                              style={{
+                                width: `${(entry.placed / Math.max(1, entry.total)) * 100}%`,
+                                backgroundColor: entry.colorHex,
+                              }}
+                            />
+                          </div>
+                          <span className="sd-mono w-7 text-right text-[9.5px]" style={{ color: 'var(--sd-text-muted)' }}>
+                            {entry.placed}/{entry.total}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {sel.ownerId && (
+                    <div className="sd-mono flex items-center justify-between text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
+                      <span>Armor: {sel.armor}</span>
+                      <span>
+                        {snapshot.airportsAndJetsEnabled
+                          ? sel.hasAirport
+                            ? 'Airport Active'
+                            : 'No Airport'
+                          : sel.buildingName ?? 'Fortified'}
+                      </span>
+                    </div>
                   )}
                 </div>
 
-                {/* Live speed-race progress bars while uncaptured */}
-                {!sel.ownerId && (
-                  <div className="flex flex-col gap-1" data-testid="race-progress-bars">
-                    {sel.raceProgress.map((entry) => (
-                      <div key={entry.factionId} className="flex items-center gap-2">
-                        <span
-                          className="sd-mono w-10 truncate text-[9.5px] font-bold"
-                          style={{ color: entry.colorHex }}
-                        >
-                          {entry.isHuman ? 'YOU' : entry.callsign.slice(0, 3)}
-                        </span>
-                        <div
-                          className="h-1.5 flex-1 overflow-hidden"
-                          style={{ backgroundColor: 'rgba(148,163,184,0.16)' }}
-                        >
-                          <div
-                            className="h-full transition-all duration-150"
-                            style={{
-                              width: `${(entry.placed / Math.max(1, entry.total)) * 100}%`,
-                              backgroundColor: entry.colorHex,
-                            }}
-                          />
-                        </div>
-                        <span className="sd-mono w-7 text-right text-[9.5px]" style={{ color: 'var(--sd-text-muted)' }}>
-                          {entry.placed}/{entry.total}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {sel.ownerId && (
-                  <div className="sd-mono flex items-center justify-between text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
-                    <span>Armor: {sel.armor}</span>
-                    <span>
-                      {snapshot.airportsAndJetsEnabled
-                        ? sel.hasAirport
-                          ? 'Airport Active'
-                          : 'No Airport'
-                        : sel.buildingName ?? 'Fortified'}
-                    </span>
-                  </div>
+                {/* 4–8 irregular border line pieces (4-col on mobile so all fit without scrolling!) */}
+                <div className="grid touch-none grid-cols-4 gap-1.5 lg:grid-cols-2" data-testid="segment-tray">
+                  {sel.trayLines.map((slot) => (
+                    <SegmentTrayPiece
+                      key={`${slot.subSectorId}-${slot.lineIndex}`}
+                      line={sel.borderLineData[slot.lineIndex]}
+                      slot={slot}
+                      playerColorHex={activeHuman?.colorHex ?? '#FACC15'}
+                      onPointerDown={handleTrayPointerDown}
+                      onClickSelect={handleTrayClick}
+                    />
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div
+                data-testid="empty-tray-prompt"
+                title="Tap any landmass to zoom in, then tap a sub-sector to load its borders"
+                className="sd-chamfer-sm flex items-center justify-between gap-2 border px-3 py-2.5"
+                style={{
+                  backgroundColor: 'var(--sd-bg)',
+                  borderColor: 'var(--sd-border)',
+                }}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Globe className="h-4 w-4 shrink-0" style={{ color: 'var(--sd-accent)' }} />
+                  <span className="sd-mono truncate text-[11px] font-semibold" style={{ color: 'var(--sd-text-muted)' }}>
+                    {snapshot.cameraFocusLevel === 'island'
+                      ? `${snapshot.focusedLandmassLabel ?? 'ISLAND'} · PICK SECTOR`
+                      : 'TAP ISLAND → SECTOR'}
+                  </span>
+                </div>
+                {snapshot.cameraFocusLevel === 'island' && (
+                  <button
+                    type="button"
+                    data-testid="back-overview-sidebar-btn"
+                    title="Return to full world overview"
+                    onClick={() => engine.showOverview()}
+                    className="sd-chamfer-sm sd-mono flex min-h-[36px] shrink-0 items-center gap-1 border px-2.5 py-1 text-[10px] font-bold hover:opacity-90 whitespace-nowrap lg:min-h-0"
+                    style={{
+                      backgroundColor: 'var(--sd-surface-alt)',
+                      borderColor: 'var(--sd-border-strong)',
+                      color: 'var(--sd-text)',
+                    }}
+                  >
+                    <ArrowLeft className="h-3 w-3" />
+                    MAP
+                  </button>
                 )}
               </div>
+            )}
+          </section>
 
-              {/* 4–8 irregular border line pieces */}
-              <div className="grid grid-cols-4 gap-1.5 lg:grid-cols-2" data-testid="segment-tray">
-                {sel.trayLines.map((slot) => (
-                  <SegmentTrayPiece
-                    key={`${slot.subSectorId}-${slot.lineIndex}`}
-                    line={sel.borderLineData[slot.lineIndex]}
-                    slot={slot}
-                    playerColorHex={activeHuman?.colorHex ?? '#FACC15'}
-                    onPointerDown={handleTrayPointerDown}
-                    onClickSelect={handleTrayClick}
-                  />
-                ))}
-              </div>
-            </>
-          ) : (
-            <div
-              data-testid="empty-tray-prompt"
-              title="Click any landmass to zoom in, then click a sub-sector to load its borders"
-              className="sd-chamfer-sm flex items-center justify-between gap-2 border px-3 py-2.5"
-              style={{
-                backgroundColor: 'var(--sd-bg)',
-                borderColor: 'var(--sd-border)',
-              }}
+          {/* Tactical Support (Q / F / E / H) */}
+          {snapshot.mode === 'tactical' && (
+            <section
+              className={`${mobileTab === 'ops' ? 'flex' : 'hidden lg:flex'} flex-col gap-1.5 lg:border-t lg:pt-2`}
+              style={{ borderColor: 'var(--sd-border)' }}
+              aria-label="Tactical support actions"
             >
-              <div className="flex min-w-0 items-center gap-2">
-                <Globe className="h-4 w-4 shrink-0" style={{ color: 'var(--sd-accent)' }} />
-                <span className="sd-mono truncate text-[11px] font-semibold" style={{ color: 'var(--sd-text-muted)' }}>
-                  {snapshot.cameraFocusLevel === 'island'
-                    ? `${snapshot.focusedLandmassLabel ?? 'ISLAND'} · PICK SECTOR`
-                    : 'CLICK ISLAND → SECTOR'}
+              <div className="flex items-baseline justify-between">
+                <span className="sd-mono text-[11px] font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
+                  REQ
                 </span>
+                <div className="flex items-baseline gap-1.5">
+                  <span className="sd-mono text-xl font-bold leading-none tabular-nums" style={{ color: 'var(--sd-accent)' }}>
+                    {snapshot.requisition}
+                  </span>
+                  <span className="sd-mono text-[10px] tabular-nums" style={{ color: 'var(--sd-text-muted)' }}>
+                    +{snapshot.reqPerSec}/s
+                  </span>
+                </div>
               </div>
-              {snapshot.cameraFocusLevel === 'island' && (
+
+              <div className="grid grid-cols-2 gap-1.5 lg:gap-1">
+                {snapshot.abilities.map((ab) => {
+                  const Icon = getAbilityIcon(ab.id);
+                  const enabled = ab.canAfford && ab.canUse && snapshot.phase === 'playing';
+                  return (
+                    <button
+                      key={ab.id}
+                      type="button"
+                      data-testid={`ability-${ab.id}`}
+                      title={`${ab.label} [${ab.hotkey}] — ${ab.description}`}
+                      disabled={!enabled && !ab.isArmed}
+                      onClick={() => {
+                        engine.triggerAbility(ab.id);
+                        if (ab.requiresTarget && !ab.isArmed) {
+                          setMobileDockOpen(false);
+                        }
+                      }}
+                      className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-1.5 border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0 lg:px-2"
+                      style={{
+                        backgroundColor: ab.isArmed
+                          ? 'var(--sd-danger)'
+                          : enabled
+                            ? 'var(--sd-surface-alt)'
+                            : 'var(--sd-bg)',
+                        borderColor: ab.isArmed
+                          ? 'var(--sd-danger)'
+                          : enabled
+                            ? 'var(--sd-accent-border)'
+                            : 'var(--sd-border)',
+                        color: ab.isArmed ? '#FFFFFF' : 'var(--sd-text)',
+                      }}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate text-[11px] font-bold uppercase">{ab.shortLabel}</span>
+                      </span>
+                      <span
+                        className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
+                        style={{ color: ab.isArmed ? '#FFFFFF' : ab.discounted ? '#38BDF8' : 'var(--sd-accent)' }}
+                      >
+                        {ab.cost}
+                      </span>
+                    </button>
+                  );
+                })}
+
+                {/* Sector Repair [H] */}
                 <button
                   type="button"
-                  data-testid="back-overview-sidebar-btn"
-                  title="Return to full world overview"
-                  onClick={() => engine.showOverview()}
-                  className="sd-chamfer-sm sd-mono flex shrink-0 items-center gap-1 border px-2 py-1 text-[10px] font-bold hover:opacity-90 whitespace-nowrap"
+                  data-testid="repair-sector-btn"
+                  title={`Repair friendly sub-sector (+${Math.round(COMBAT_CONFIG.repair.healFraction * 100)}% HP) [${COMBAT_CONFIG.repair.hotkey}]`}
+                  disabled={!snapshot.canRepair && !snapshot.repairArmed}
+                  onClick={() => {
+                    const wasArmed = snapshot.repairArmed;
+                    engine.toggleRepairMode();
+                    if (!wasArmed) setMobileDockOpen(false);
+                  }}
+                  className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-1.5 border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0 lg:px-2"
+                  style={{
+                    backgroundColor: snapshot.repairArmed
+                      ? 'var(--sd-success)'
+                      : snapshot.canRepair
+                        ? 'var(--sd-surface-alt)'
+                        : 'var(--sd-bg)',
+                    borderColor: snapshot.repairArmed
+                      ? 'var(--sd-success)'
+                      : snapshot.canRepair
+                        ? 'var(--sd-success)'
+                        : 'var(--sd-border)',
+                    color: snapshot.repairArmed ? '#0B0F17' : 'var(--sd-text)',
+                  }}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <Wrench className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate text-[11px] font-bold uppercase">Repair</span>
+                  </span>
+                  <span
+                    className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
+                    style={{ color: snapshot.repairArmed ? '#0B0F17' : 'var(--sd-success)' }}
+                  >
+                    {snapshot.repairCost}
+                  </span>
+                </button>
+              </div>
+
+              {/* Air Wing & Airports (gated by enableAirportsAndJets) */}
+              {snapshot.airportsAndJetsEnabled && (
+                <div
+                  className="mt-0.5 flex flex-col gap-1 border-t pt-1.5"
+                  style={{ borderColor: 'var(--sd-border)' }}
+                  aria-label="Air wing and airports"
+                  data-testid="air-wing-section"
+                >
+                  <div className="flex items-center justify-between text-[10.5px]">
+                    <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
+                      Air Wing
+                    </span>
+                    <span
+                      className="sd-mono tabular-nums"
+                      style={{
+                        color:
+                          snapshot.playerAirportCount > 0 &&
+                          snapshot.playerHangarUsed >= snapshot.playerHangarCap
+                            ? 'var(--sd-warning)'
+                            : 'var(--sd-text-muted)',
+                      }}
+                      data-testid="hangar-capacity"
+                    >
+                      {snapshot.playerAirportCount > 0
+                        ? `${snapshot.playerHangarUsed}/${snapshot.playerHangarCap}`
+                        : '0 Bases'}
+                      {snapshot.activeEnemyJetCount > 0 ? ` · ${snapshot.activeEnemyJetCount} Hostile` : ''}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="build-airport-btn"
+                    title={`Build 4-pad Airbase in a captured sector (max ${snapshot.maxJetsPerAirport} jets/base) [B]`}
+                    disabled={!snapshot.canBuildAirport && !snapshot.airportPlacementArmed}
+                    onClick={() => {
+                      const wasArmed = snapshot.airportPlacementArmed;
+                      engine.toggleAirportPlacement();
+                      if (!wasArmed) setMobileDockOpen(false);
+                    }}
+                    className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-2 border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0"
+                    style={{
+                      backgroundColor: snapshot.airportPlacementArmed
+                        ? 'var(--sd-accent)'
+                        : snapshot.canBuildAirport
+                          ? 'var(--sd-surface-alt)'
+                          : 'var(--sd-bg)',
+                      borderColor: snapshot.airportPlacementArmed
+                        ? 'var(--sd-accent)'
+                        : snapshot.canBuildAirport
+                          ? 'var(--sd-accent-border)'
+                          : 'var(--sd-border)',
+                      color: snapshot.airportPlacementArmed ? 'var(--sd-accent-text)' : 'var(--sd-text)',
+                    }}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Plane className="h-3.5 w-3.5 shrink-0" />
+                      <span className="text-[11px] font-bold uppercase">
+                        {snapshot.airportPlacementArmed ? 'Pick Sector' : 'Airbase'}
+                      </span>
+                    </span>
+                    <span
+                      className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
+                      style={{
+                        color: snapshot.airportPlacementArmed
+                          ? 'var(--sd-accent-text)'
+                          : 'var(--sd-accent)',
+                      }}
+                    >
+                      {snapshot.airportCost}
+                    </span>
+                  </button>
+
+                  {snapshot.playerAirportCount > 0 && (
+                    <div className="flex flex-col gap-1" data-testid="aircraft-roster">
+                      {snapshot.aircraft.map((jet) => (
+                        <div key={jet.id} className="flex items-stretch gap-1">
+                          <button
+                            type="button"
+                            data-testid={`deploy-${jet.id}`}
+                            title={`${jet.name} (${jet.roleLabel}) [${jet.hotkey}] — ${jet.description}`}
+                            disabled={!jet.canDeploy}
+                            onClick={() => engine.deployAircraft(jet.id, snapshot.activeHumanFactionId)}
+                            className="sd-chamfer-sm flex min-h-[40px] min-w-0 flex-1 items-center justify-between gap-2 border px-2 py-1 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0"
+                            style={{
+                              backgroundColor: jet.canDeploy ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
+                              borderColor: jet.canDeploy ? jet.accentHex : 'var(--sd-border)',
+                              color: 'var(--sd-text)',
+                            }}
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <Plane className="h-3 w-3 shrink-0" style={{ color: jet.accentHex }} />
+                              <span className="truncate text-[11px] font-bold">
+                                {jet.shortCode} · {jet.roleLabel}
+                              </span>
+                              {jet.activeCount > 0 && (
+                                <span className="sd-mono text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
+                                  ×{jet.activeCount}
+                                </span>
+                              )}
+                            </span>
+                            <span
+                              className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
+                              style={{ color: jet.accentHex }}
+                            >
+                              {jet.cost}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`aim-${jet.id}`}
+                            aria-label={`Direct ${jet.name} target`}
+                            aria-pressed={jet.isAiming}
+                            disabled={!jet.canDeploy && !jet.isAiming}
+                            onClick={() => {
+                              const wasAiming = jet.isAiming;
+                              engine.toggleAircraftAim(jet.id);
+                              if (!wasAiming) setMobileDockOpen(false);
+                            }}
+                            className="sd-chamfer-sm flex w-10 shrink-0 items-center justify-center border transition-colors disabled:cursor-not-allowed disabled:opacity-40 lg:w-7"
+                            style={{
+                              backgroundColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-bg)',
+                              borderColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-border)',
+                              color: jet.isAiming ? '#FFFFFF' : jet.accentHex,
+                            }}
+                            title={`Assign ${jet.shortCode} strike target`}
+                          >
+                            <Crosshair className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(snapshot.playerAccuracyBonusPct > 0 ||
+                snapshot.playerScorePerSec > 0 ||
+                snapshot.supportCostMultiplier < 1 ||
+                snapshot.botsJammedRemainingSec > 0) && (
+                <div className="sd-mono flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
+                  {snapshot.playerScorePerSec > 0 && (
+                    <span style={{ color: '#F59E0B' }}>CIT +{snapshot.playerScorePerSec}/s</span>
+                  )}
+                  {snapshot.playerAccuracyBonusPct > 0 && (
+                    <span style={{ color: '#38BDF8' }}>ACC +{snapshot.playerAccuracyBonusPct}%</span>
+                  )}
+                  {snapshot.supportCostMultiplier < 1 && (
+                    <span style={{ color: '#38BDF8' }}>UPL -30%</span>
+                  )}
+                  {snapshot.botsJammedRemainingSec > 0 && (
+                    <span style={{ color: '#38BDF8' }}>
+                      EMP {snapshot.botsJammedRemainingSec.toFixed(1)}s
+                    </span>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Mobile Chunk Jump Panel (< lg only) */}
+          <section
+            className={`${mobileTab === 'chunks' ? 'flex' : 'hidden'} flex-col gap-1.5 lg:hidden`}
+            aria-label="Mobile chunk navigation"
+          >
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  engine.showOverview();
+                  setMobileDockOpen(false);
+                }}
+                className="sd-chamfer-sm sd-mono flex min-h-[40px] flex-1 items-center justify-center gap-1.5 border px-3 text-xs font-bold whitespace-nowrap"
+                style={{
+                  backgroundColor:
+                    snapshot.cameraFocusLevel === 'overview' ? 'var(--sd-accent)' : 'var(--sd-bg)',
+                  borderColor:
+                    snapshot.cameraFocusLevel === 'overview' ? 'var(--sd-accent)' : 'var(--sd-accent-border)',
+                  color:
+                    snapshot.cameraFocusLevel === 'overview' ? 'var(--sd-accent-text)' : 'var(--sd-accent)',
+                }}
+              >
+                <Globe className="h-3.5 w-3.5" />
+                WORLD MAP
+              </button>
+              {snapshot.cameraFocusLevel === 'subSector' && (
+                <button
+                  type="button"
+                  onClick={() => engine.backToIsland()}
+                  className="sd-chamfer-sm sd-mono flex min-h-[40px] flex-1 items-center justify-center gap-1.5 border px-3 text-xs font-bold whitespace-nowrap"
                   style={{
                     backgroundColor: 'var(--sd-surface-alt)',
                     borderColor: 'var(--sd-border-strong)',
                     color: 'var(--sd-text)',
                   }}
                 >
-                  <ArrowLeft className="h-3 w-3" />
-                  MAP
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  ISLAND
                 </button>
               )}
             </div>
-          )}
-        </section>
-
-        {/* Tactical Support (Q / F / E / H) */}
-        {snapshot.mode === 'tactical' && (
-          <section
-            className="flex flex-col gap-1.5 border-t pt-2"
-            style={{ borderColor: 'var(--sd-border)' }}
-            aria-label="Tactical support actions"
-          >
-            <div className="flex items-baseline justify-between">
-              <span className="sd-mono text-[11px] font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
-                REQ
-              </span>
-              <div className="flex items-baseline gap-1.5">
-                <span className="sd-mono text-xl font-bold leading-none tabular-nums" style={{ color: 'var(--sd-accent)' }}>
-                  {snapshot.requisition}
-                </span>
-                <span className="sd-mono text-[10px] tabular-nums" style={{ color: 'var(--sd-text-muted)' }}>
-                  +{snapshot.reqPerSec}/s
-                </span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-1">
-              {snapshot.abilities.map((ab) => {
-                const Icon = getAbilityIcon(ab.id);
-                const enabled = ab.canAfford && ab.canUse && snapshot.phase === 'playing';
+            <div className="grid grid-cols-2 gap-1.5">
+              {snapshot.chunks.map((ch) => {
+                const isSelectedChunk = sel?.chunkIndex === ch.chunkIndex;
                 return (
                   <button
-                    key={ab.id}
+                    key={ch.chunkIndex}
                     type="button"
-                    data-testid={`ability-${ab.id}`}
-                    title={`${ab.label} [${ab.hotkey}] — ${ab.description}`}
-                    disabled={!enabled && !ab.isArmed}
-                    onClick={() => engine.triggerAbility(ab.id)}
-                    className="sd-chamfer-sm flex items-center justify-between gap-1.5 border px-2 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+                    onClick={() => {
+                      engine.focusChunk(ch.chunkIndex);
+                      setMobileDockOpen(false);
+                    }}
+                    className="sd-chamfer-sm flex min-h-[48px] flex-col justify-center gap-1 border px-2.5 py-1.5 text-left"
                     style={{
-                      backgroundColor: ab.isArmed
-                        ? 'var(--sd-danger)'
-                        : enabled
-                          ? 'var(--sd-surface-alt)'
-                          : 'var(--sd-bg)',
-                      borderColor: ab.isArmed
-                        ? 'var(--sd-danger)'
-                        : enabled
-                          ? 'var(--sd-accent-border)'
-                          : 'var(--sd-border)',
-                      color: ab.isArmed ? '#FFFFFF' : 'var(--sd-text)',
+                      backgroundColor: isSelectedChunk ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
+                      borderColor: isSelectedChunk ? 'var(--sd-accent)' : 'var(--sd-border)',
                     }}
                   >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <Icon className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate text-[11px] font-bold uppercase">{ab.shortLabel}</span>
-                    </span>
-                    <span
-                      className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
-                      style={{ color: ab.isArmed ? '#FFFFFF' : ab.discounted ? '#38BDF8' : 'var(--sd-accent)' }}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="sd-mono truncate text-[10.5px] font-bold">
+                        {ch.code} · {CHUNK_LABELS[ch.archetype]}
+                      </span>
+                      <span className="sd-mono shrink-0 text-[10px] tabular-nums" style={{ color: 'var(--sd-text-muted)' }}>
+                        {ch.capturedSubSectors}/{ch.totalSubSectors}
+                      </span>
+                    </div>
+                    <div
+                      className="flex h-1.5 w-full overflow-hidden"
+                      style={{ backgroundColor: 'rgba(148,163,184,0.16)' }}
                     >
-                      {ab.cost}
-                    </span>
+                      {ch.factionCounts.map((fc) => (
+                        <div
+                          key={fc.factionId}
+                          style={{
+                            width: `${(fc.count / Math.max(1, ch.totalSubSectors)) * 100}%`,
+                            backgroundColor: fc.colorHex,
+                          }}
+                        />
+                      ))}
+                    </div>
                   </button>
                 );
               })}
-
-              {/* Sector Repair [H] */}
-              <button
-                type="button"
-                data-testid="repair-sector-btn"
-                title={`Repair friendly sub-sector (+${Math.round(COMBAT_CONFIG.repair.healFraction * 100)}% HP) [${COMBAT_CONFIG.repair.hotkey}]`}
-                disabled={!snapshot.canRepair && !snapshot.repairArmed}
-                onClick={() => engine.toggleRepairMode()}
-                className="sd-chamfer-sm flex items-center justify-between gap-1.5 border px-2 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
-                style={{
-                  backgroundColor: snapshot.repairArmed
-                    ? 'var(--sd-success)'
-                    : snapshot.canRepair
-                      ? 'var(--sd-surface-alt)'
-                      : 'var(--sd-bg)',
-                  borderColor: snapshot.repairArmed
-                    ? 'var(--sd-success)'
-                    : snapshot.canRepair
-                      ? 'var(--sd-success)'
-                      : 'var(--sd-border)',
-                  color: snapshot.repairArmed ? '#0B0F17' : 'var(--sd-text)',
-                }}
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <Wrench className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate text-[11px] font-bold uppercase">Repair</span>
-                </span>
-                <span
-                  className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
-                  style={{ color: snapshot.repairArmed ? '#0B0F17' : 'var(--sd-success)' }}
-                >
-                  {snapshot.repairCost}
-                </span>
-              </button>
             </div>
+          </section>
 
-            {/* Air Wing & Airports (B / Z / X / C) */}
-            {snapshot.airportsAndJetsEnabled && (
-              <div
-                className="mt-0.5 flex flex-col gap-1 border-t pt-1.5"
-                style={{ borderColor: 'var(--sd-border)' }}
-                aria-label="Air wing and airports"
-                data-testid="air-wing-section"
-              >
-                <div className="flex items-center justify-between text-[10.5px]">
-                  <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
-                    Air Wing
-                  </span>
-                  <span
-                    className="sd-mono tabular-nums"
-                    style={{
-                      color:
-                        snapshot.playerAirportCount > 0 &&
-                        snapshot.playerHangarUsed >= snapshot.playerHangarCap
-                          ? 'var(--sd-warning)'
-                          : 'var(--sd-text-muted)',
-                    }}
-                    data-testid="hangar-capacity"
-                  >
-                    {snapshot.playerAirportCount > 0
-                      ? `${snapshot.playerHangarUsed}/${snapshot.playerHangarCap}`
-                      : '0 Bases'}
-                    {snapshot.activeEnemyJetCount > 0 ? ` · ${snapshot.activeEnemyJetCount} Hostile` : ''}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  data-testid="build-airport-btn"
-                  title={`Build 4-pad Airbase in a captured sector (max ${snapshot.maxJetsPerAirport} jets/base) [B]`}
-                  disabled={!snapshot.canBuildAirport && !snapshot.airportPlacementArmed}
-                  onClick={() => engine.toggleAirportPlacement()}
-                  className="sd-chamfer-sm flex items-center justify-between gap-2 border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+          {/* Standings strip */}
+          <section
+            className={`${mobileTab === 'ranks' ? 'flex' : 'hidden lg:flex'} flex-col gap-0.5 lg:mt-auto lg:border-t lg:pt-2`}
+            style={{ borderColor: 'var(--sd-border)' }}
+            aria-label="Live standings"
+          >
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
+                Standings
+              </span>
+              <Shield className="h-3 w-3" style={{ color: 'var(--sd-text-muted)' }} />
+            </div>
+            <div className="flex flex-col gap-0.5">
+              {sortedStandings.map((f) => (
+                <div
+                  key={f.id}
+                  className="flex items-center justify-between px-2 py-1 text-xs lg:py-0.5"
                   style={{
-                    backgroundColor: snapshot.airportPlacementArmed
-                      ? 'var(--sd-accent)'
-                      : snapshot.canBuildAirport
-                        ? 'var(--sd-surface-alt)'
-                        : 'var(--sd-bg)',
-                    borderColor: snapshot.airportPlacementArmed
-                      ? 'var(--sd-accent)'
-                      : snapshot.canBuildAirport
-                        ? 'var(--sd-accent-border)'
-                        : 'var(--sd-border)',
-                    color: snapshot.airportPlacementArmed ? 'var(--sd-accent-text)' : 'var(--sd-text)',
+                    backgroundColor: f.id === snapshot.activeHumanFactionId ? 'var(--sd-surface-alt)' : 'transparent',
                   }}
                 >
-                  <span className="flex items-center gap-1.5">
-                    <Plane className="h-3.5 w-3.5 shrink-0" />
-                    <span className="text-[11px] font-bold uppercase">
-                      {snapshot.airportPlacementArmed ? 'Pick Sector' : 'Airbase'}
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="inline-block h-2.5 w-2.5 shrink-0"
+                      style={{ backgroundColor: f.colorHex }}
+                    />
+                    <span className="sd-mono truncate font-semibold">
+                      {f.callsign}
+                      {f.isPlayer ? ' ★' : ''}
                     </span>
-                  </span>
-                  <span
-                    className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
-                    style={{
-                      color: snapshot.airportPlacementArmed
-                        ? 'var(--sd-accent-text)'
-                        : 'var(--sd-accent)',
-                    }}
-                  >
-                    {snapshot.airportCost}
-                  </span>
-                </button>
-
-                {snapshot.playerAirportCount > 0 && (
-                  <div className="flex flex-col gap-1" data-testid="aircraft-roster">
-                    {snapshot.aircraft.map((jet) => (
-                      <div key={jet.id} className="flex items-stretch gap-1">
-                        <button
-                          type="button"
-                          data-testid={`deploy-${jet.id}`}
-                          title={`${jet.name} (${jet.roleLabel}) [${jet.hotkey}] — ${jet.description}`}
-                          disabled={!jet.canDeploy}
-                          onClick={() => engine.deployAircraft(jet.id, snapshot.activeHumanFactionId)}
-                          className="sd-chamfer-sm flex min-w-0 flex-1 items-center justify-between gap-2 border px-2 py-1 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
-                          style={{
-                            backgroundColor: jet.canDeploy ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
-                            borderColor: jet.canDeploy ? jet.accentHex : 'var(--sd-border)',
-                            color: 'var(--sd-text)',
-                          }}
-                        >
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            <Plane className="h-3 w-3 shrink-0" style={{ color: jet.accentHex }} />
-                            <span className="truncate text-[11px] font-bold">
-                              {jet.shortCode} · {jet.roleLabel}
-                            </span>
-                            {jet.activeCount > 0 && (
-                              <span className="sd-mono text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
-                                ×{jet.activeCount}
-                              </span>
-                            )}
-                          </span>
-                          <span
-                            className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
-                            style={{ color: jet.accentHex }}
-                          >
-                            {jet.cost}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid={`aim-${jet.id}`}
-                          aria-label={`Direct ${jet.name} target`}
-                          aria-pressed={jet.isAiming}
-                          disabled={!jet.canDeploy && !jet.isAiming}
-                          onClick={() => engine.toggleAircraftAim(jet.id)}
-                          className="sd-chamfer-sm flex w-7 shrink-0 items-center justify-center border transition-colors disabled:cursor-not-allowed disabled:opacity-40"
-                          style={{
-                            backgroundColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-bg)',
-                            borderColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-border)',
-                            color: jet.isAiming ? '#FFFFFF' : jet.accentHex,
-                          }}
-                          title={`Assign ${jet.shortCode} strike target`}
-                        >
-                          <Crosshair className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ))}
                   </div>
-                )}
-              </div>
-            )}
-
-            {(snapshot.playerAccuracyBonusPct > 0 ||
-              snapshot.playerScorePerSec > 0 ||
-              snapshot.supportCostMultiplier < 1 ||
-              snapshot.botsJammedRemainingSec > 0) && (
-              <div className="sd-mono flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
-                {snapshot.playerScorePerSec > 0 && (
-                  <span style={{ color: '#F59E0B' }}>CIT +{snapshot.playerScorePerSec}/s</span>
-                )}
-                {snapshot.playerAccuracyBonusPct > 0 && (
-                  <span style={{ color: '#38BDF8' }}>ACC +{snapshot.playerAccuracyBonusPct}%</span>
-                )}
-                {snapshot.supportCostMultiplier < 1 && (
-                  <span style={{ color: '#38BDF8' }}>UPL -30%</span>
-                )}
-                {snapshot.botsJammedRemainingSec > 0 && (
-                  <span style={{ color: '#38BDF8' }}>
-                    EMP {snapshot.botsJammedRemainingSec.toFixed(1)}s
-                  </span>
-                )}
-              </div>
-            )}
+                  <div className="sd-mono flex shrink-0 items-center gap-2.5 tabular-nums">
+                    <span className="text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
+                      {f.subSectorsClaimed}s·{f.buildingsHeld}b
+                    </span>
+                    <span className="font-bold" style={{ color: f.colorHex }}>
+                      {f.score}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </section>
-        )}
-
-        {/* Standings strip */}
-        <section
-          className="mt-auto flex flex-col gap-0.5 border-t pt-2"
-          style={{ borderColor: 'var(--sd-border)' }}
-          aria-label="Live standings"
-        >
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
-              Standings
-            </span>
-            <Shield className="h-3 w-3" style={{ color: 'var(--sd-text-muted)' }} />
-          </div>
-          <div className="flex flex-col gap-0.5">
-            {sortedStandings.map((f) => (
-              <div
-                key={f.id}
-                className="flex items-center justify-between px-2 py-0.5 text-xs"
-                style={{
-                  backgroundColor: f.id === snapshot.activeHumanFactionId ? 'var(--sd-surface-alt)' : 'transparent',
-                }}
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <span
-                    className="inline-block h-2.5 w-2.5 shrink-0"
-                    style={{ backgroundColor: f.colorHex }}
-                  />
-                  <span className="sd-mono truncate font-semibold">
-                    {f.callsign}
-                    {f.isPlayer ? ' ★' : ''}
-                  </span>
-                </div>
-                <div className="sd-mono flex shrink-0 items-center gap-2.5 tabular-nums">
-                  <span className="text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
-                    {f.subSectorsClaimed}s·{f.buildingsHeld}b
-                  </span>
-                  <span className="font-bold" style={{ color: f.colorHex }}>
-                    {f.score}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
+        </div>
       </aside>
 
-      {/* Right Column: Home + Chunk Bar + Match Timer + Free Camera Canvas */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {/* Right Column on Desktop / Center Map on Mobile */}
+      <div className="order-2 flex min-h-0 min-w-0 flex-1 flex-col">
+        {/* Desktop Top Navigation: Home + Chunk Bar + Match Timer */}
         <nav
           aria-label="Chunk navigation"
           data-testid="chunk-selector-bar"
-          className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b px-2.5 py-2"
+          className="hidden shrink-0 items-center gap-1.5 overflow-x-auto border-b px-2.5 py-2 lg:flex"
           style={{
             backgroundColor: 'var(--sd-surface)',
             borderColor: 'var(--sd-border)',
@@ -941,7 +1447,6 @@ export function WarTableClient() {
             );
           })}
 
-          {/* 5-Minute Match Countdown Timer */}
           <div
             data-testid="match-timer"
             title="Remaining match time"
@@ -965,8 +1470,8 @@ export function WarTableClient() {
           </div>
         </nav>
 
-        {/* Interactive 2048×2048 Free Camera Canvas */}
-        <main className="relative min-h-[300px] min-w-0 flex-1 overflow-hidden">
+        {/* Interactive 2048×2048 Free Camera & Touch Canvas */}
+        <main className="relative min-h-[200px] min-w-0 flex-1 overflow-hidden">
           <canvas
             ref={canvasRef}
             data-testid="game-canvas"
@@ -977,15 +1482,55 @@ export function WarTableClient() {
               engine.handleWheel(e.clientX, e.clientY, e.deltaY);
             }}
             onPointerDown={(e) => {
-              if (e.button === 1 || e.button === 2) {
-                e.preventDefault();
-                downOriginRef.current = { x: e.clientX, y: e.clientY };
-                isPanningRef.current = true;
-                engine.beginCameraPan(e.clientX, e.clientY);
+              if (e.pointerType === 'mouse') {
+                if (e.button === 1 || e.button === 2) {
+                  e.preventDefault();
+                  mousePanRef.current = {
+                    pointerId: e.pointerId,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    button: e.button,
+                  };
+                  engine.beginCameraPan(e.clientX, e.clientY);
+                }
+                return;
+              }
+
+              // Touch / Pen gesture handling (1-finger tap, 1-finger pan, 2-finger pinch-zoom)
+              if (trayDragPointerRef.current) return;
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+              canvasPointersRef.current.set(e.pointerId, {
+                x: e.clientX,
+                y: e.clientY,
+                startX: e.clientX,
+                startY: e.clientY,
+                pointerType: e.pointerType,
+              });
+
+              if (canvasPointersRef.current.size === 1) {
+                canvasTouchGestureRef.current = 'none';
+                pinchPrevRef.current = null;
+              } else if (canvasPointersRef.current.size >= 2) {
+                engine.endCameraPan();
+                canvasTouchGestureRef.current = 'pinch';
+                const pts = Array.from(canvasPointersRef.current.values());
+                const p0 = pts[0];
+                const p1 = pts[1];
+                pinchPrevRef.current = {
+                  dist: Math.max(12, Math.hypot(p1.x - p0.x, p1.y - p0.y)),
+                  midX: (p0.x + p1.x) / 2,
+                  midY: (p0.y + p1.y) / 2,
+                };
               }
             }}
             onClick={(e) => {
-              if (e.button === 0) engine.handleCanvasClick(e.clientX, e.clientY);
+              if (e.button !== 0) return;
+              if (performance.now() - lastTouchHandledMsRef.current < 450) return;
+              handleCanvasAction(e.clientX, e.clientY);
             }}
             className="absolute inset-0 h-full w-full touch-none select-none"
             style={{
@@ -1003,7 +1548,7 @@ export function WarTableClient() {
 
           {/* Floating Chamfered Zoom Controls (+ / - / %) */}
           <div
-            className="absolute right-3 bottom-3 flex flex-col items-stretch gap-1"
+            className="absolute right-2.5 bottom-2.5 flex flex-col items-stretch gap-1 lg:right-3 lg:bottom-3"
             data-testid="zoom-controls"
           >
             <button
@@ -1011,7 +1556,7 @@ export function WarTableClient() {
               data-testid="zoom-in-btn"
               aria-label="Zoom in"
               onClick={() => engine.zoomIn()}
-              className="sd-chamfer-sm flex h-9 w-9 items-center justify-center border hover:opacity-90"
+              className="sd-chamfer-sm flex h-11 w-11 items-center justify-center border hover:opacity-90 lg:h-9 lg:w-9"
               style={{
                 backgroundColor: 'var(--sd-surface)',
                 borderColor: 'var(--sd-border-strong)',
@@ -1025,7 +1570,7 @@ export function WarTableClient() {
               data-testid="zoom-reset-btn"
               aria-label="Reset camera to full world overview"
               onClick={() => engine.showOverview()}
-              className="sd-chamfer-sm sd-mono flex h-7 w-9 items-center justify-center border text-[10px] font-bold hover:opacity-90"
+              className="sd-chamfer-sm sd-mono flex h-8 w-11 items-center justify-center border text-[10px] font-bold hover:opacity-90 lg:h-7 lg:w-9"
               style={{
                 backgroundColor: 'var(--sd-surface)',
                 borderColor: 'var(--sd-border)',
@@ -1039,7 +1584,7 @@ export function WarTableClient() {
               data-testid="zoom-out-btn"
               aria-label="Zoom out"
               onClick={() => engine.zoomOut()}
-              className="sd-chamfer-sm flex h-9 w-9 items-center justify-center border hover:opacity-90"
+              className="sd-chamfer-sm flex h-11 w-11 items-center justify-center border hover:opacity-90 lg:h-9 lg:w-9"
               style={{
                 backgroundColor: 'var(--sd-surface)',
                 borderColor: 'var(--sd-border-strong)',
@@ -1052,7 +1597,7 @@ export function WarTableClient() {
 
           {/* Subtle control hint strip in bottom-left */}
           <div
-            className="sd-chamfer-sm sd-mono pointer-events-none absolute bottom-3 left-3 border px-2.5 py-1 text-[10px]"
+            className="sd-chamfer-sm sd-mono pointer-events-none absolute bottom-3 left-3 hidden border px-2.5 py-1 text-[10px] lg:block"
             style={{
               backgroundColor: 'var(--sd-surface)',
               borderColor: 'var(--sd-border)',
@@ -1061,14 +1606,21 @@ export function WarTableClient() {
           >
             WASD/Drag: Pan · Wheel: Zoom · Esc: Cancel
           </div>
+          <div
+            className="sd-chamfer-sm sd-mono pointer-events-none absolute bottom-2.5 left-2.5 border px-2 py-1 text-[10px] lg:hidden"
+            style={{
+              backgroundColor: 'var(--sd-surface)',
+              borderColor: 'var(--sd-border)',
+              color: 'var(--sd-text-muted)',
+            }}
+          >
+            Drag: Pan · Pinch: Zoom
+          </div>
 
-          {(artilleryArmed ||
-            snapshot.repairArmed ||
-            snapshot.airportPlacementArmed ||
-            snapshot.aimingAircraftId !== null ||
-            snapshot.selectedLine !== null) && (
+          {/* Active Armed Action / Selected Line Banner (with touch Cancel button) */}
+          {hasArmedMode && (
             <div
-              className="sd-chamfer-sm sd-mono pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 border px-3.5 py-1 text-xs font-bold whitespace-nowrap"
+              className="sd-chamfer-sm sd-mono absolute top-2.5 left-1/2 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 border px-3 py-1 text-xs font-bold whitespace-nowrap lg:top-3"
               style={{
                 backgroundColor: 'var(--sd-surface)',
                 borderColor: snapshot.repairArmed
@@ -1083,15 +1635,29 @@ export function WarTableClient() {
                     : 'var(--sd-accent)',
               }}
             >
-              {artilleryArmed
-                ? 'ARTILLERY · Click enemy sector'
-                : snapshot.repairArmed
-                  ? 'REPAIR · Click friendly sector'
-                  : snapshot.airportPlacementArmed
-                    ? 'AIRBASE · Click friendly sector'
-                    : snapshot.aimingAircraftId
-                      ? `${snapshot.aimingAircraftId.toUpperCase()} · Click target`
-                      : `${sel?.code ?? 'SECTOR'} · Click matching border`}
+              <span className="truncate">
+                {artilleryArmed
+                  ? 'ARTILLERY · Tap enemy sector'
+                  : snapshot.repairArmed
+                    ? 'REPAIR · Tap friendly sector'
+                    : snapshot.airportPlacementArmed
+                      ? 'AIRBASE · Tap friendly sector'
+                      : snapshot.aimingAircraftId
+                        ? `${snapshot.aimingAircraftId.toUpperCase()} · Tap target`
+                        : `${sel?.code ?? 'SECTOR'} · Drag or tap border`}
+              </span>
+              <button
+                type="button"
+                aria-label="Cancel selection"
+                onClick={() => engine.cancelSelection()}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border hover:opacity-80"
+                style={{
+                  borderColor: 'currentColor',
+                  color: 'currentColor',
+                }}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
@@ -1117,7 +1683,7 @@ export function WarTableClient() {
                   <button
                     type="button"
                     onClick={() => engine.togglePause()}
-                    className="sd-chamfer-sm sd-display flex items-center justify-center gap-2 py-2.5 text-lg font-bold"
+                    className="sd-chamfer-sm sd-display flex min-h-[44px] items-center justify-center gap-2 py-2.5 text-lg font-bold"
                     style={{
                       backgroundColor: 'var(--sd-accent)',
                       color: 'var(--sd-accent-text)',
@@ -1129,7 +1695,7 @@ export function WarTableClient() {
                   <button
                     type="button"
                     onClick={() => engine.restartMatch()}
-                    className="sd-chamfer-sm flex items-center justify-center gap-2 border py-2.5 text-sm font-semibold"
+                    className="sd-chamfer-sm flex min-h-[44px] items-center justify-center gap-2 border py-2.5 text-sm font-semibold"
                     style={{
                       backgroundColor: 'var(--sd-surface-alt)',
                       borderColor: 'var(--sd-border)',
@@ -1141,7 +1707,7 @@ export function WarTableClient() {
                   </button>
                   <Link
                     href="/"
-                    className="sd-chamfer-sm flex items-center justify-center gap-2 border py-2.5 text-sm font-semibold"
+                    className="sd-chamfer-sm flex min-h-[44px] items-center justify-center gap-2 border py-2.5 text-sm font-semibold"
                     style={{
                       backgroundColor: 'var(--sd-bg)',
                       borderColor: 'var(--sd-border)',

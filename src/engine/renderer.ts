@@ -423,6 +423,7 @@ class TacticalRenderer {
           activeHumanColorHex,
           theme,
           camera.zoom,
+          drag.isDragging && drag.isTouch ? drag.touchFingerWorld ?? null : null,
         );
       }
     }
@@ -884,9 +885,21 @@ class TacticalRenderer {
     colorHex: string,
     theme: IThemeConfig,
     zoom: number,
+    touchFingerWorld?: Point | null,
   ) {
     // Exact world-scale & true-orientation preview centered directly on cursor (NO map hints!)
     ctx.save();
+    if (touchFingerWorld) {
+      ctx.strokeStyle = rgba(colorHex, 0.55);
+      ctx.lineWidth = Math.max(1.4, 1.8 / Math.max(0.65, zoom));
+      ctx.setLineDash([4 / Math.max(0.65, zoom), 4 / Math.max(0.65, zoom)]);
+      ctx.beginPath();
+      ctx.moveTo(touchFingerWorld.x, touchFingerWorld.y);
+      ctx.lineTo(pointerWorld.x, pointerWorld.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
     ctx.beginPath();
     for (let i = 0; i < line.localPoints.length; i++) {
       const px = pointerWorld.x + line.localPoints[i].x;
@@ -909,6 +922,14 @@ class TacticalRenderer {
     ctx.beginPath();
     ctx.arc(pointerWorld.x, pointerWorld.y, Math.max(2.2, 2.6 / Math.max(0.65, zoom)), 0, Math.PI * 2);
     ctx.fill();
+
+    if (touchFingerWorld) {
+      ctx.strokeStyle = rgba(colorHex, 0.85);
+      ctx.lineWidth = Math.max(1.5, 1.8 / Math.max(0.65, zoom));
+      ctx.beginPath();
+      ctx.arc(pointerWorld.x, pointerWorld.y, Math.max(7, 9 / Math.max(0.65, zoom)), 0, Math.PI * 2);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 

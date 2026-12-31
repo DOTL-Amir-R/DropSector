@@ -316,6 +316,8 @@ export interface DragState {
   lineIndex: number;
   pointerWorld: Point;
   isDragging: boolean;
+  isTouch?: boolean;
+  touchFingerWorld?: Point | null;
 }
 
 export type GamePhase = 'idle' | 'playing' | 'paused' | 'finished';

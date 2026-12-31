@@ -131,6 +131,7 @@ export class GameEngine {
   private dpr = 1;
   private rafId: number | null = null;
   private lastFrameMs = 0;
+  private resizeObserver: ResizeObserver | null = null;
 
   private config: MatchConfig;
   private features: GameFeatures;
@@ -444,6 +445,11 @@ export class GameEngine {
     this.snapCameraOverview();
     this.preloadActiveSpritePacks();
     window.addEventListener('resize', this.resize);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver?.disconnect();
+      this.resizeObserver = new ResizeObserver(() => this.resize());
+      this.resizeObserver.observe(canvas);
+    }
     this.lastFrameMs = performance.now();
     if (this.rafId === null) this.rafId = requestAnimationFrame(this.loop);
   }
@@ -454,6 +460,8 @@ export class GameEngine {
       this.rafId = null;
     }
     window.removeEventListener('resize', this.resize);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.canvas = null;
     this.ctx = null;
   }
@@ -656,6 +664,36 @@ export class GameEngine {
     const factor = deltaY < 0 ? 1 + step : 1 / (1 + step);
     this.camera.zoomAt(factor, sx, sy, this.viewportW, this.viewportH);
     this.emitSnapshot(false);
+  }
+
+  handlePinchZoom(
+    factor: number,
+    midClientX: number,
+    midClientY: number,
+    panDxPx: number,
+    panDyPx: number,
+  ) {
+    if (!this.canvas) return;
+    const rect = this.canvas.getBoundingClientRect();
+    this.camera.pinchZoomAt(
+      factor,
+      midClientX - rect.left,
+      midClientY - rect.top,
+      panDxPx,
+      panDyPx,
+      this.viewportW,
+      this.viewportH,
+    );
+    this.emitSnapshot(false);
+  }
+
+  clearPointer() {
+    this.pointerScreen = null;
+    this.pointerWorld = null;
+  }
+
+  hasSelectedLine(): boolean {
+    return this.drag !== null;
   }
 
   setPanKey(key: string, pressed: boolean) {
@@ -1377,7 +1415,13 @@ export class GameEngine {
     return true;
   }
 
-  beginLineFromTray(lineIndex: number, clientX: number, clientY: number, isDrag: boolean) {
+  beginLineFromTray(
+    lineIndex: number,
+    clientX: number,
+    clientY: number,
+    isDrag: boolean,
+    isTouch = false,
+  ) {
     if (this.phase !== 'playing' || !this.selectedSubSectorId) return;
     const sub = this.subSectorMap.get(this.selectedSubSectorId);
     if (!sub || sub.ownerId !== null) return;
@@ -1402,6 +1446,8 @@ export class GameEngine {
       lineIndex,
       pointerWorld: worldPt,
       isDragging: isDrag,
+      isTouch,
+      touchFingerWorld: isTouch ? worldPt : null,
     };
     this.emitSnapshot(true);
   }
@@ -1421,7 +1467,7 @@ export class GameEngine {
     this.emitSnapshot(true);
   }
 
-  handlePointerMove(clientX: number, clientY: number) {
+  handlePointerMove(clientX: number, clientY: number, touchFingerClient?: Point) {
     if (this.isCameraPanning && this.panLastClient) {
       const dx = clientX - this.panLastClient.x;
       const dy = clientY - this.panLastClient.y;
@@ -1444,6 +1490,17 @@ export class GameEngine {
 
     if (this.drag) {
       this.drag.pointerWorld = worldPt;
+      if (touchFingerClient) {
+        this.drag.isTouch = true;
+        this.drag.touchFingerWorld = this.camera.screenToWorld(
+          touchFingerClient.x - rect.left,
+          touchFingerClient.y - rect.top,
+          this.viewportW,
+          this.viewportH,
+        );
+      } else if (this.drag.isTouch && !touchFingerClient) {
+        this.drag.touchFingerWorld = null;
+      }
     } else {
       const hit = this.findSubSectorAt(worldPt);
       this.hoveredSubSectorId = hit?.data.id ?? null;

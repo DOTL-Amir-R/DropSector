@@ -17,6 +17,7 @@ import { GAME_CONFIG } from '../config/gameConfig';
 import { WORLD_CONFIG } from '../config/worldConfig';
 import { isBotAirDoctrineEnabled } from './botController';
 import { calculateEffectiveDamage, computeSubSectorMaxStats } from './combatMath';
+import { CameraController } from './camera';
 import { GameEngine } from './GameEngine';
 import { pointInPolygon } from './geometry';
 import { ENTITY_RENDERERS, resolveEntityRenderer } from './renderers';
@@ -929,5 +930,32 @@ test('sub-sector capture awards burst Requisition, +20 PERFECT streak bonus, pas
     Math.floor(beforeTick + expectedRate2 * 2),
   );
   assert.equal(engine.getSnapshot().requisition, expectedAfterTick);
+});
+
+test('mobile viewport camera allows full 2048x2048 overview fit and pinchZoomAt anchors midpoint 1:1', () => {
+  const cam = new CameraController();
+  // Narrow 375x420 mobile canvas viewport (overview fit ~0.168)
+  cam.updateBounds(375, 420);
+  const overviewFit = cam.computeFitZoom(
+    WORLD_CONFIG.worldWidth,
+    WORLD_CONFIG.worldHeight,
+    375,
+    420,
+    WORLD_CONFIG.camera.overviewPadding,
+  );
+  assert.ok(overviewFit < 0.25 && overviewFit > WORLD_CONFIG.camera.minZoomFloor);
+  cam.snapTo({ x: 1024, y: 1024, zoom: overviewFit });
+  assert.ok(Math.abs(cam.zoom - overviewFit) < 1e-6, 'Mobile camera must not clip overview zoom floor');
+
+  // Verify 2-finger pinchZoomAt keeps world anchor fixed under midpoint when panning/pinching
+  const prevMid = { x: 160, y: 200 };
+  const nextMid = { x: 180, y: 215 };
+  const worldBefore = cam.screenToWorld(prevMid.x, prevMid.y, 375, 420);
+  cam.pinchZoomAt(1.5, nextMid.x, nextMid.y, nextMid.x - prevMid.x, nextMid.y - prevMid.y, 375, 420);
+  const worldAfter = cam.screenToWorld(nextMid.x, nextMid.y, 375, 420);
+
+  assert.ok(Math.abs(worldAfter.x - worldBefore.x) < 1e-3);
+  assert.ok(Math.abs(worldAfter.y - worldBefore.y) < 1e-3);
+  assert.ok(cam.zoom > overviewFit * 1.4);
 });
 

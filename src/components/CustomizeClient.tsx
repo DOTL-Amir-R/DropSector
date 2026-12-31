@@ -54,10 +54,10 @@ export function CustomizeClient() {
           className="flex flex-wrap items-center justify-between gap-4 border-b pb-4"
           style={{ borderColor: 'var(--sd-border)' }}
         >
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-3 sm:gap-4">
             <Link
               href="/"
-              className="sd-chamfer-sm flex items-center gap-1.5 border px-3 py-1.5 text-sm font-medium transition-colors hover:opacity-85 whitespace-nowrap"
+              className="sd-chamfer-sm flex min-h-[44px] items-center gap-1.5 border px-3 py-1.5 text-sm font-medium transition-colors hover:opacity-85 whitespace-nowrap sm:min-h-0"
               style={{
                 backgroundColor: 'var(--sd-surface)',
                 borderColor: 'var(--sd-border)',
@@ -67,13 +67,13 @@ export function CustomizeClient() {
               <ArrowLeft className="h-4 w-4" />
               Lobby
             </Link>
-            <h1 className="sd-display text-3xl font-bold leading-none sm:text-4xl">
+            <h1 className="sd-display text-2xl font-bold leading-none sm:text-4xl">
               Faction &amp; Theme Console
             </h1>
           </div>
           <Link
             href="/play?autostart=1"
-            className="sd-chamfer-sm sd-display flex items-center gap-2 px-5 py-2 text-lg font-bold transition-transform hover:opacity-95 whitespace-nowrap active:scale-[0.98]"
+            className="sd-chamfer-sm sd-display flex min-h-[44px] items-center gap-2 px-5 py-2 text-lg font-bold transition-transform hover:opacity-95 whitespace-nowrap active:scale-[0.98] sm:min-h-0"
             style={{
               backgroundColor: 'var(--sd-accent)',
               color: 'var(--sd-accent-text)',
@@ -101,7 +101,7 @@ export function CustomizeClient() {
                       type="button"
                       onClick={() => handleSelectColor(preset.hex)}
                       aria-pressed={selected}
-                      className="sd-chamfer-sm flex items-center gap-2.5 border px-2.5 py-2 text-left transition-colors"
+                      className="sd-chamfer-sm flex min-h-[44px] items-center gap-2.5 border px-2.5 py-2 text-left transition-colors"
                       style={{
                         backgroundColor: selected ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
                         borderColor: selected ? preset.hex : 'var(--sd-border)',
@@ -183,7 +183,7 @@ export function CustomizeClient() {
                       title={theme.description}
                       onClick={() => sessionStore.updateConfig({ themeId: theme.id })}
                       aria-pressed={active}
-                      className="sd-chamfer-sm flex items-center justify-between gap-3 border px-3.5 py-2.5 text-left transition-colors"
+                      className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-3 border px-3.5 py-2.5 text-left transition-colors"
                       style={{
                         backgroundColor: active ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
                         borderColor: active ? 'var(--sd-accent)' : 'var(--sd-border)',
@@ -218,7 +218,7 @@ export function CustomizeClient() {
 
           <div className="flex flex-col lg:col-span-7">
             <div
-              className="sd-chamfer flex min-h-[400px] flex-1 flex-col overflow-hidden border lg:min-h-[540px]"
+              className="sd-chamfer flex min-h-[260px] flex-1 flex-col overflow-hidden border sm:min-h-[380px] lg:min-h-[540px]"
               style={{ borderColor: 'var(--sd-border)' }}
             >
               <ArchipelagoPreview
