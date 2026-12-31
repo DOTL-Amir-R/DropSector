@@ -232,16 +232,18 @@ export function WarTableClient() {
       // Zoom shortcuts
       if (e.key === '=' || e.key === '+') engine.zoomIn();
       if (e.key === '-') engine.zoomOut();
-      // Air Wing hotkeys
-      if (e.key === 'b' || e.key === 'B') engine.toggleAirportPlacement();
-      if (e.key === 'z' || e.key === 'Z') {
-        engine.deployAircraft('f-15', engine.getSnapshot().activeHumanFactionId);
-      }
-      if (e.key === 'x' || e.key === 'X') {
-        engine.deployAircraft('f-22', engine.getSnapshot().activeHumanFactionId);
-      }
-      if (e.key === 'c' || e.key === 'C') {
-        engine.deployAircraft('f-35', engine.getSnapshot().activeHumanFactionId);
+      // Air Wing hotkeys (active only when enableAirportsAndJets is enabled)
+      if (engine.getSnapshot().airportsAndJetsEnabled) {
+        if (e.key === 'b' || e.key === 'B') engine.toggleAirportPlacement();
+        if (e.key === 'z' || e.key === 'Z') {
+          engine.deployAircraft('f-15', engine.getSnapshot().activeHumanFactionId);
+        }
+        if (e.key === 'x' || e.key === 'X') {
+          engine.deployAircraft('f-22', engine.getSnapshot().activeHumanFactionId);
+        }
+        if (e.key === 'c' || e.key === 'C') {
+          engine.deployAircraft('f-35', engine.getSnapshot().activeHumanFactionId);
+        }
       }
     };
 
@@ -473,7 +475,13 @@ export function WarTableClient() {
                 {sel.ownerId && (
                   <div className="sd-mono flex items-center justify-between text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
                     <span>Armor: {sel.armor}</span>
-                    <span>{sel.hasAirport ? 'Airport Active' : 'No Airport'}</span>
+                    <span>
+                      {snapshot.airportsAndJetsEnabled
+                        ? sel.hasAirport
+                          ? 'Airport Active'
+                          : 'No Airport'
+                        : sel.buildingName ?? 'Fortified'}
+                    </span>
                   </div>
                 )}
               </div>
@@ -629,129 +637,132 @@ export function WarTableClient() {
             </div>
 
             {/* Air Wing & Airports (B / Z / X / C) */}
-            <div
-              className="mt-0.5 flex flex-col gap-1 border-t pt-1.5"
-              style={{ borderColor: 'var(--sd-border)' }}
-              aria-label="Air wing and airports"
-            >
-              <div className="flex items-center justify-between text-[10.5px]">
-                <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
-                  Air Wing
-                </span>
-                <span
-                  className="sd-mono tabular-nums"
-                  style={{
-                    color:
-                      snapshot.playerAirportCount > 0 &&
-                      snapshot.playerHangarUsed >= snapshot.playerHangarCap
-                        ? 'var(--sd-warning)'
-                        : 'var(--sd-text-muted)',
-                  }}
-                  data-testid="hangar-capacity"
-                >
-                  {snapshot.playerAirportCount > 0
-                    ? `${snapshot.playerHangarUsed}/${snapshot.playerHangarCap}`
-                    : '0 Bases'}
-                  {snapshot.activeEnemyJetCount > 0 ? ` · ${snapshot.activeEnemyJetCount} Hostile` : ''}
-                </span>
-              </div>
-
-              <button
-                type="button"
-                data-testid="build-airport-btn"
-                title={`Build 4-pad Airbase in a captured sector (max ${snapshot.maxJetsPerAirport} jets/base) [B]`}
-                disabled={!snapshot.canBuildAirport && !snapshot.airportPlacementArmed}
-                onClick={() => engine.toggleAirportPlacement()}
-                className="sd-chamfer-sm flex items-center justify-between gap-2 border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
-                style={{
-                  backgroundColor: snapshot.airportPlacementArmed
-                    ? 'var(--sd-accent)'
-                    : snapshot.canBuildAirport
-                      ? 'var(--sd-surface-alt)'
-                      : 'var(--sd-bg)',
-                  borderColor: snapshot.airportPlacementArmed
-                    ? 'var(--sd-accent)'
-                    : snapshot.canBuildAirport
-                      ? 'var(--sd-accent-border)'
-                      : 'var(--sd-border)',
-                  color: snapshot.airportPlacementArmed ? 'var(--sd-accent-text)' : 'var(--sd-text)',
-                }}
+            {snapshot.airportsAndJetsEnabled && (
+              <div
+                className="mt-0.5 flex flex-col gap-1 border-t pt-1.5"
+                style={{ borderColor: 'var(--sd-border)' }}
+                aria-label="Air wing and airports"
+                data-testid="air-wing-section"
               >
-                <span className="flex items-center gap-1.5">
-                  <Plane className="h-3.5 w-3.5 shrink-0" />
-                  <span className="text-[11px] font-bold uppercase">
-                    {snapshot.airportPlacementArmed ? 'Pick Sector' : 'Airbase'}
+                <div className="flex items-center justify-between text-[10.5px]">
+                  <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
+                    Air Wing
                   </span>
-                </span>
-                <span
-                  className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
+                  <span
+                    className="sd-mono tabular-nums"
+                    style={{
+                      color:
+                        snapshot.playerAirportCount > 0 &&
+                        snapshot.playerHangarUsed >= snapshot.playerHangarCap
+                          ? 'var(--sd-warning)'
+                          : 'var(--sd-text-muted)',
+                    }}
+                    data-testid="hangar-capacity"
+                  >
+                    {snapshot.playerAirportCount > 0
+                      ? `${snapshot.playerHangarUsed}/${snapshot.playerHangarCap}`
+                      : '0 Bases'}
+                    {snapshot.activeEnemyJetCount > 0 ? ` · ${snapshot.activeEnemyJetCount} Hostile` : ''}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="build-airport-btn"
+                  title={`Build 4-pad Airbase in a captured sector (max ${snapshot.maxJetsPerAirport} jets/base) [B]`}
+                  disabled={!snapshot.canBuildAirport && !snapshot.airportPlacementArmed}
+                  onClick={() => engine.toggleAirportPlacement()}
+                  className="sd-chamfer-sm flex items-center justify-between gap-2 border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
                   style={{
-                    color: snapshot.airportPlacementArmed
-                      ? 'var(--sd-accent-text)'
-                      : 'var(--sd-accent)',
+                    backgroundColor: snapshot.airportPlacementArmed
+                      ? 'var(--sd-accent)'
+                      : snapshot.canBuildAirport
+                        ? 'var(--sd-surface-alt)'
+                        : 'var(--sd-bg)',
+                    borderColor: snapshot.airportPlacementArmed
+                      ? 'var(--sd-accent)'
+                      : snapshot.canBuildAirport
+                        ? 'var(--sd-accent-border)'
+                        : 'var(--sd-border)',
+                    color: snapshot.airportPlacementArmed ? 'var(--sd-accent-text)' : 'var(--sd-text)',
                   }}
                 >
-                  {snapshot.airportCost}
-                </span>
-              </button>
+                  <span className="flex items-center gap-1.5">
+                    <Plane className="h-3.5 w-3.5 shrink-0" />
+                    <span className="text-[11px] font-bold uppercase">
+                      {snapshot.airportPlacementArmed ? 'Pick Sector' : 'Airbase'}
+                    </span>
+                  </span>
+                  <span
+                    className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
+                    style={{
+                      color: snapshot.airportPlacementArmed
+                        ? 'var(--sd-accent-text)'
+                        : 'var(--sd-accent)',
+                    }}
+                  >
+                    {snapshot.airportCost}
+                  </span>
+                </button>
 
-              {snapshot.playerAirportCount > 0 && (
-                <div className="flex flex-col gap-1" data-testid="aircraft-roster">
-                  {snapshot.aircraft.map((jet) => (
-                    <div key={jet.id} className="flex items-stretch gap-1">
-                      <button
-                        type="button"
-                        data-testid={`deploy-${jet.id}`}
-                        title={`${jet.name} (${jet.roleLabel}) [${jet.hotkey}] — ${jet.description}`}
-                        disabled={!jet.canDeploy}
-                        onClick={() => engine.deployAircraft(jet.id, snapshot.activeHumanFactionId)}
-                        className="sd-chamfer-sm flex min-w-0 flex-1 items-center justify-between gap-2 border px-2 py-1 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
-                        style={{
-                          backgroundColor: jet.canDeploy ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
-                          borderColor: jet.canDeploy ? jet.accentHex : 'var(--sd-border)',
-                          color: 'var(--sd-text)',
-                        }}
-                      >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <Plane className="h-3 w-3 shrink-0" style={{ color: jet.accentHex }} />
-                          <span className="truncate text-[11px] font-bold">
-                            {jet.shortCode} · {jet.roleLabel}
-                          </span>
-                          {jet.activeCount > 0 && (
-                            <span className="sd-mono text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
-                              ×{jet.activeCount}
-                            </span>
-                          )}
-                        </span>
-                        <span
-                          className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
-                          style={{ color: jet.accentHex }}
+                {snapshot.playerAirportCount > 0 && (
+                  <div className="flex flex-col gap-1" data-testid="aircraft-roster">
+                    {snapshot.aircraft.map((jet) => (
+                      <div key={jet.id} className="flex items-stretch gap-1">
+                        <button
+                          type="button"
+                          data-testid={`deploy-${jet.id}`}
+                          title={`${jet.name} (${jet.roleLabel}) [${jet.hotkey}] — ${jet.description}`}
+                          disabled={!jet.canDeploy}
+                          onClick={() => engine.deployAircraft(jet.id, snapshot.activeHumanFactionId)}
+                          className="sd-chamfer-sm flex min-w-0 flex-1 items-center justify-between gap-2 border px-2 py-1 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+                          style={{
+                            backgroundColor: jet.canDeploy ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
+                            borderColor: jet.canDeploy ? jet.accentHex : 'var(--sd-border)',
+                            color: 'var(--sd-text)',
+                          }}
                         >
-                          {jet.cost}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`aim-${jet.id}`}
-                        aria-label={`Direct ${jet.name} target`}
-                        aria-pressed={jet.isAiming}
-                        disabled={!jet.canDeploy && !jet.isAiming}
-                        onClick={() => engine.toggleAircraftAim(jet.id)}
-                        className="sd-chamfer-sm flex w-7 shrink-0 items-center justify-center border transition-colors disabled:cursor-not-allowed disabled:opacity-40"
-                        style={{
-                          backgroundColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-bg)',
-                          borderColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-border)',
-                          color: jet.isAiming ? '#FFFFFF' : jet.accentHex,
-                        }}
-                        title={`Assign ${jet.shortCode} strike target`}
-                      >
-                        <Crosshair className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <Plane className="h-3 w-3 shrink-0" style={{ color: jet.accentHex }} />
+                            <span className="truncate text-[11px] font-bold">
+                              {jet.shortCode} · {jet.roleLabel}
+                            </span>
+                            {jet.activeCount > 0 && (
+                              <span className="sd-mono text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
+                                ×{jet.activeCount}
+                              </span>
+                            )}
+                          </span>
+                          <span
+                            className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
+                            style={{ color: jet.accentHex }}
+                          >
+                            {jet.cost}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`aim-${jet.id}`}
+                          aria-label={`Direct ${jet.name} target`}
+                          aria-pressed={jet.isAiming}
+                          disabled={!jet.canDeploy && !jet.isAiming}
+                          onClick={() => engine.toggleAircraftAim(jet.id)}
+                          className="sd-chamfer-sm flex w-7 shrink-0 items-center justify-center border transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+                          style={{
+                            backgroundColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-bg)',
+                            borderColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-border)',
+                            color: jet.isAiming ? '#FFFFFF' : jet.accentHex,
+                          }}
+                          title={`Assign ${jet.shortCode} strike target`}
+                        >
+                          <Crosshair className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {(snapshot.playerAccuracyBonusPct > 0 ||
               snapshot.playerScorePerSec > 0 ||

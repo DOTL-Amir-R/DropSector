@@ -1,6 +1,7 @@
 'use client';
 
 import { Layers } from 'lucide-react';
+import { GAME_CONFIG } from '@/src/config/gameConfig';
 import {
   GRAPHICS_MODE_LIST,
   type GraphicsModeId,
@@ -104,40 +105,46 @@ export function GraphicsModeSelector({
         })}
       </div>
 
-      {/* Optional per-category overrides for Jets and Buildings */}
+      {/* Optional per-category overrides */}
       <div
-        className="grid grid-cols-2 gap-2 border-t pt-2.5"
+        className={
+          GAME_CONFIG.features.enableAirportsAndJets
+            ? 'grid grid-cols-2 gap-2 border-t pt-2.5'
+            : 'grid grid-cols-1 gap-2 border-t pt-2.5'
+        }
         style={{ borderColor: 'var(--sd-border)' }}
       >
-        <label className="flex flex-col gap-1">
-          <span className="sd-mono text-[10px] font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
-            Fighter Jets Override
-          </span>
-          <select
-            data-testid="gfx-override-jets"
-            aria-label="Fighter jets graphics mode override"
-            value={value.jetsOverride ?? 'auto'}
-            onChange={(e) => handleCategoryOverride('jetsOverride', e.target.value)}
-            className="sd-mono h-7 border px-2 text-[11px] font-semibold focus-visible:outline-2"
-            style={{
-              backgroundColor: 'var(--sd-bg)',
-              borderColor: 'var(--sd-border)',
-              color: 'var(--sd-text)',
-              outlineColor: 'var(--sd-accent)',
-            }}
-          >
-            <option value="auto">Follow Global</option>
-            {GRAPHICS_MODE_LIST.map((m) => (
-              <option key={m.id} value={m.id} disabled={!m.available}>
-                {m.label}{!m.available ? ' (Coming Soon)' : ''}
-              </option>
-            ))}
-          </select>
-        </label>
+        {GAME_CONFIG.features.enableAirportsAndJets && (
+          <label className="flex flex-col gap-1">
+            <span className="sd-mono text-[10px] font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
+              Fighter Jets Override
+            </span>
+            <select
+              data-testid="gfx-override-jets"
+              aria-label="Fighter jets graphics mode override"
+              value={value.jetsOverride ?? 'auto'}
+              onChange={(e) => handleCategoryOverride('jetsOverride', e.target.value)}
+              className="sd-mono h-7 border px-2 text-[11px] font-semibold focus-visible:outline-2"
+              style={{
+                backgroundColor: 'var(--sd-bg)',
+                borderColor: 'var(--sd-border)',
+                color: 'var(--sd-text)',
+                outlineColor: 'var(--sd-accent)',
+              }}
+            >
+              <option value="auto">Follow Global</option>
+              {GRAPHICS_MODE_LIST.map((m) => (
+                <option key={m.id} value={m.id} disabled={!m.available}>
+                  {m.label}{!m.available ? ' (Coming Soon)' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
 
         <label className="flex flex-col gap-1">
           <span className="sd-mono text-[10px] font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
-            Buildings &amp; Bases Override
+            Buildings Override
           </span>
           <select
             data-testid="gfx-override-buildings"

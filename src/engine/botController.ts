@@ -105,3 +105,8 @@ export function createBotEntity(params: {
     willMiss: false,
   };
 }
+
+export function isBotAirDoctrineEnabled(mode: GameModeId, enableAirportsAndJets: boolean): boolean {
+  return mode === 'tactical' && enableAirportsAndJets;
+}
+

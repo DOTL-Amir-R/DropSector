@@ -24,8 +24,14 @@ export interface DifficultyConfig {
   botMistakeChance: number;
 }
 
+export interface GameFeatures {
+  /** Master toggle for Airbase construction, AI air doctrine, and Fighter Jet production */
+  enableAirportsAndJets: boolean;
+}
+
 export interface GameConfig {
   matchDurationSec: number;
+  features: GameFeatures;
   rosterRange: { min: number; max: number; defaultCount: number };
   accuracy: {
     maxErrorDistancePx: number;
@@ -46,7 +52,15 @@ export interface GameConfig {
   tactical: {
     startingRequisition: number;
     passiveRequisitionPerSec: number;
+    /** Additional passive Requisition/sec generated per captured sub-sector */
+    passiveRequisitionPerSubSectorPerSec: number;
     maxRequisition: number;
+    /** Instant Requisition burst awarded upon capturing a full sub-sector */
+    subSectorCaptureRequisition: number;
+    /** Bonus Requisition awarded when capturing with high-accuracy PERFECT streaks */
+    perfectCaptureRequisitionBonus: number;
+    /** Minimum active streak required (alongside PERFECT accuracy) for the streak capture bonus */
+    perfectCaptureMinStreak: number;
   };
   airWing: {
     /** Maximum active jets supported per built Airport hangar */
@@ -87,6 +101,9 @@ export interface GameConfig {
 
 export const GAME_CONFIG: GameConfig = {
   matchDurationSec: 300,
+  features: {
+    enableAirportsAndJets: false,
+  },
   rosterRange: { min: 2, max: 4, defaultCount: 3 },
   accuracy: {
     maxErrorDistancePx: 145,
@@ -133,7 +150,11 @@ export const GAME_CONFIG: GameConfig = {
   tactical: {
     startingRequisition: 60,
     passiveRequisitionPerSec: 3,
-    maxRequisition: 350,
+    passiveRequisitionPerSubSectorPerSec: 3.5,
+    maxRequisition: 500,
+    subSectorCaptureRequisition: 75,
+    perfectCaptureRequisitionBonus: 20,
+    perfectCaptureMinStreak: 2,
   },
   airWing: {
     maxJetsPerAirport: 4,
@@ -165,7 +186,7 @@ export const GAME_CONFIG: GameConfig = {
     tactical: {
       id: 'tactical',
       label: 'Tactical',
-      summary: 'Buildings, airports, fighter wings, and ballistic artillery over 2048×2048.',
+      summary: 'Buildings, EMP, sector repair, and ballistic artillery over 2048×2048.',
     },
   },
   difficulties: {

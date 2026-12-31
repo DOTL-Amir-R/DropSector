@@ -15,6 +15,7 @@ import {
 } from '../config/graphicsConfig';
 import { GAME_CONFIG } from '../config/gameConfig';
 import { WORLD_CONFIG } from '../config/worldConfig';
+import { isBotAirDoctrineEnabled } from './botController';
 import { calculateEffectiveDamage, computeSubSectorMaxStats } from './combatMath';
 import { GameEngine } from './GameEngine';
 import { pointInPolygon } from './geometry';
@@ -24,12 +25,13 @@ import { hexToRgbTuple, recolorGreenMaskPixel } from './spriteRecolor';
 import { generateWorld } from './worldGenerator';
 import type { MatchConfig } from './types';
 
-function makeTestConfig(seed = 408219): MatchConfig {
+function makeTestConfig(seed = 408219, features?: MatchConfig['features']): MatchConfig {
   return {
     mode: 'tactical',
     mapId: 'balanced-theatre',
     worldSeed: seed,
     themeId: 'war-table',
+    features,
     roster: [
       { id: 'player-1', type: 'human', name: 'ALPHA', colorHex: '#FACC15', difficulty: 'medium' },
       { id: 'bot-1', type: 'ai', name: 'VANGUARD', colorHex: '#38BDF8', difficulty: 'medium' },
@@ -165,7 +167,7 @@ test('simultaneous speed-race leaves interior uncaptured until 100%, then winner
 });
 
 test('armor mitigation and sub-sector neutralization at 0 HP release building, destroy airport, and reopen race', () => {
-  const engine = new GameEngine(makeTestConfig(555111));
+  const engine = new GameEngine(makeTestConfig(555111, { enableAirportsAndJets: true }));
   engine.startMatch();
 
   // Verify armor-mitigated damage math
@@ -262,7 +264,7 @@ test('airport enforces max 4 jets/airport, max 2 airports/chunk, fuel burn, RTB,
     return sub.data.centroid;
   };
 
-  const engine = new GameEngine(makeTestConfig(314159));
+  const engine = new GameEngine(makeTestConfig(314159, { enableAirportsAndJets: true }));
   engine.startMatch();
   engine.grantRequisitionForTest('player-1', 900);
 
@@ -285,7 +287,7 @@ test('airport enforces max 4 jets/airport, max 2 airports/chunk, fuel burn, RTB,
   assert.equal(engine.getChunkAirports(0).length, COMBAT_CONFIG.airport.maxPerChunkPerFaction);
 
   // Build one more test engine with 1 airport to test 4-jet cap & fuel cycle
-  const fuelEngine = new GameEngine(makeTestConfig(271828));
+  const fuelEngine = new GameEngine(makeTestConfig(271828, { enableAirportsAndJets: true }));
   fuelEngine.startMatch();
   fuelEngine.grantRequisitionForTest('player-1', 900);
   const homeSub = fuelEngine.getAllSubSectors()[0];
@@ -473,7 +475,7 @@ test('green-mask team recoloring preserves non-green pixels and luminance-blends
 });
 
 test('jet Winchester RTB, simultaneous refuel+rearm, no-airport passive patrol, and death_crash lifecycle', () => {
-  const engine = new GameEngine(makeTestConfig(602214));
+  const engine = new GameEngine(makeTestConfig(602214, { enableAirportsAndJets: true }));
   engine.startMatch();
   engine.grantRequisitionForTest('player-1', 600);
 
@@ -512,7 +514,7 @@ test('jet Winchester RTB, simultaneous refuel+rearm, no-airport passive patrol, 
   assert.equal(jet.state, 'RTB');
 
   // If no friendly airport exists, Winchester jet stays on passive patrol without attacking
-  const strandedEngine = new GameEngine(makeTestConfig(602215));
+  const strandedEngine = new GameEngine(makeTestConfig(602215, { enableAirportsAndJets: true }));
   strandedEngine.startMatch();
   strandedEngine.grantRequisitionForTest('player-1', 600);
   const sSubs = strandedEngine.getAllSubSectors();
@@ -814,3 +816,118 @@ test('ballistic artillery requires friendly sector, launches from nearest origin
     assert.ok(enemyTarget.hp < hpBeforeLaunch, 'Artillery must apply armor-mitigated damage on arrival');
   }
 });
+
+test('enableAirportsAndJets=false disables human and AI airports/jets while keeping artillery, EMP, and repair active', () => {
+  assert.equal(GAME_CONFIG.features.enableAirportsAndJets, false);
+  assert.equal(isBotAirDoctrineEnabled('tactical', GAME_CONFIG.features.enableAirportsAndJets), false);
+
+  const engine = new GameEngine(makeTestConfig(707070));
+  engine.startMatch();
+  engine.grantRequisitionForTest('player-1', 400);
+  engine.grantRequisitionForTest('bot-1', 400);
+
+  const subs = engine.getAllSubSectors();
+  const playerSub = subs[0];
+  const botSub = subs[1];
+  for (let i = 0; i < playerSub.data.borderLines.length; i++) {
+    engine.attemptPlaceBorderLine('player-1', playerSub.data.id, i, playerSub.data.borderLines[i].centroid, 100);
+  }
+  for (let i = 0; i < botSub.data.borderLines.length; i++) {
+    engine.attemptPlaceBorderLine('bot-1', botSub.data.id, i, botSub.data.borderLines[i].centroid, 100);
+  }
+
+  const site = playerSub.building
+    ? { x: playerSub.building.x + 38, y: playerSub.building.y }
+    : playerSub.data.centroid;
+  assert.equal(engine.buildAirportAt('player-1', site), false, 'Human airport creation must be disabled');
+  engine.toggleAirportPlacement();
+  assert.equal(engine.getSnapshot().airportPlacementArmed, false);
+  assert.equal(engine.getSnapshot().airportsAndJetsEnabled, false);
+  assert.equal(engine.getSnapshot().canBuildAirport, false);
+  assert.equal(engine.deployAircraft('f-15', 'player-1'), false, 'Fighter jet deployment must be disabled');
+
+  // Step 12 seconds so AI bot air doctrine ticks would run if enabled
+  for (let i = 0; i < 12; i++) {
+    engine.stepSimulationForTest(1);
+  }
+  assert.equal(engine.getChunkAirports(0).length, 0);
+  assert.equal(engine.getChunkAirports(botSub.data.chunkIndex).length, 0);
+  assert.equal(engine.getAirUnits().length, 0);
+
+  // Artillery, EMP, and Repair remain fully active
+  const snap = engine.getSnapshot();
+  assert.equal(snap.abilities.find((a) => a.id === 'artillery-strike')?.canUse, true);
+  assert.equal(snap.abilities.find((a) => a.id === 'emp-jammer')?.canUse, true);
+  engine.damageSubSector(playerSub.data.id, 'bot-1', 120, 1.0, 'TEST');
+  assert.equal(engine.getSnapshot().canRepair, true);
+});
+
+test('sub-sector capture awards burst Requisition, +20 PERFECT streak bonus, passive sector Req/sec, and floating +REQ popup', () => {
+  const engine = new GameEngine(makeTestConfig(505050));
+  engine.startMatch();
+
+  const subs = engine.getAllSubSectors().filter((s) => s.building === null);
+  assert.ok(subs.length >= 2, 'Expected at least 2 plain sub-sectors without buildings');
+  const goodSub = subs[0];
+  const perfectSub = subs[1];
+
+  const baseReqPerSec = GAME_CONFIG.tactical.passiveRequisitionPerSec;
+  assert.equal(engine.getSnapshot().reqPerSec, baseReqPerSec);
+
+  // 1. Capture first sub-sector using GOOD (78%) placements -> awards base capture burst without PERFECT bonus
+  const goodStartReq = engine.getSnapshot().requisition;
+  const n1 = goodSub.data.borderLines.length;
+  for (let i = 0; i < n1; i++) {
+    engine.attemptPlaceBorderLine('player-1', goodSub.data.id, i, goodSub.data.borderLines[i].centroid, 78);
+  }
+  const expectedAfterGood =
+    goodStartReq +
+    n1 * GAME_CONFIG.scoring.tiers.good.requisitionReward +
+    GAME_CONFIG.tactical.subSectorCaptureRequisition;
+  assert.equal(engine.getSnapshot().requisition, expectedAfterGood);
+
+  const goodReqPopup = engine
+    .getActivePopups()
+    .find((p) => p.text === `+${GAME_CONFIG.tactical.subSectorCaptureRequisition} REQ`);
+  assert.ok(goodReqPopup, 'Capture must spawn floating +REQ popup');
+  assert.equal(goodReqPopup.x, goodSub.data.centroid.x);
+
+  // Passive reqPerSec increased by 1 owned sub-sector
+  const expectedRate1 = Number(
+    (baseReqPerSec + GAME_CONFIG.tactical.passiveRequisitionPerSubSectorPerSec).toFixed(1),
+  );
+  assert.equal(engine.getSnapshot().reqPerSec, expectedRate1);
+
+  // 2. Capture second sub-sector with PERFECT (100%) streak -> awards base + 20 PERFECT bonus
+  const perfStartReq = engine.getSnapshot().requisition;
+  const n2 = perfectSub.data.borderLines.length;
+  for (let i = 0; i < n2; i++) {
+    engine.attemptPlaceBorderLine('player-1', perfectSub.data.id, i, perfectSub.data.borderLines[i].centroid, 100);
+  }
+  const burstPerfect =
+    GAME_CONFIG.tactical.subSectorCaptureRequisition +
+    GAME_CONFIG.tactical.perfectCaptureRequisitionBonus;
+  const expectedAfterPerfect =
+    perfStartReq + n2 * GAME_CONFIG.scoring.tiers.perfect.requisitionReward + burstPerfect;
+  assert.equal(engine.getSnapshot().requisition, expectedAfterPerfect);
+
+  const perfReqPopup = engine
+    .getActivePopups()
+    .find((p) => p.text === `+${burstPerfect} REQ` && p.subText === 'PERFECT STREAK');
+  assert.ok(perfReqPopup, 'PERFECT streak capture must spawn +95 REQ popup');
+
+  // Passive reqPerSec increased for 2 owned sub-sectors and ticks accurately over 2s
+  const expectedRate2 = Number(
+    (baseReqPerSec + 2 * GAME_CONFIG.tactical.passiveRequisitionPerSubSectorPerSec).toFixed(1),
+  );
+  assert.equal(engine.getSnapshot().reqPerSec, expectedRate2);
+
+  const beforeTick = engine.getSnapshot().requisition;
+  engine.stepSimulationForTest(2);
+  const expectedAfterTick = Math.min(
+    GAME_CONFIG.tactical.maxRequisition,
+    Math.floor(beforeTick + expectedRate2 * 2),
+  );
+  assert.equal(engine.getSnapshot().requisition, expectedAfterTick);
+});
+

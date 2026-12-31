@@ -1,7 +1,7 @@
 import { AIRCRAFT_LIST, getAircraftType, type AircraftId } from '@/src/config/aircraft';
 import { getBuildingType } from '@/src/config/buildings';
 import { COMBAT_CONFIG } from '@/src/config/combatConfig';
-import { GAME_CONFIG, getStreakMultiplier } from '@/src/config/gameConfig';
+import { GAME_CONFIG, getStreakMultiplier, type GameFeatures } from '@/src/config/gameConfig';
 import {
   DEFAULT_GRAPHICS_PREFERENCES,
   getEffectiveJetGraphicsMode,
@@ -19,7 +19,7 @@ import { resolveTheme, type IThemeConfig } from '@/src/config/theme';
 import { WORLD_CONFIG } from '@/src/config/worldConfig';
 import { evaluateBorderLinePlacement, evaluateKnownAccuracy } from './accuracyEvaluator';
 import { AirUnitController } from './airUnitController';
-import { createBotEntity, getBotStrategy } from './botController';
+import { createBotEntity, getBotStrategy, isBotAirDoctrineEnabled } from './botController';
 import { CameraController } from './camera';
 import { applyDamageToTarget, computeSubSectorMaxStats } from './combatMath';
 import { pointInPolygon } from './geometry';
@@ -133,6 +133,7 @@ export class GameEngine {
   private lastFrameMs = 0;
 
   private config: MatchConfig;
+  private features: GameFeatures;
   private theme: IThemeConfig;
   private graphics: GraphicsPreferences = DEFAULT_GRAPHICS_PREFERENCES;
   private world: WorldData;
@@ -186,6 +187,7 @@ export class GameEngine {
 
   constructor(initialConfig: MatchConfig) {
     this.config = initialConfig;
+    this.features = { ...GAME_CONFIG.features, ...initialConfig.features };
     this.theme = resolveTheme(initialConfig.themeId);
     this.graphics = sanitizeGraphicsPreferences(initialConfig.graphics);
     this.rng = createSeededRng(initialConfig.worldSeed);
@@ -197,6 +199,7 @@ export class GameEngine {
 
   private preloadActiveSpritePacks() {
     if (typeof window === 'undefined') return;
+    if (!this.features.enableAirportsAndJets) return;
     if (getEffectiveJetGraphicsMode(this.graphics) === 'pixel_2d') {
       const uniquePacks = new Set(AIRCRAFT_LIST.map((a) => a.spritePackId));
       for (const packId of uniquePacks) {
@@ -375,6 +378,7 @@ export class GameEngine {
 
   configureAndStart(nextConfig: MatchConfig) {
     this.config = nextConfig;
+    this.features = { ...GAME_CONFIG.features, ...nextConfig.features };
     this.theme = resolveTheme(nextConfig.themeId);
     this.graphics = sanitizeGraphicsPreferences(nextConfig.graphics);
     this.preloadActiveSpritePacks();
@@ -719,6 +723,9 @@ export class GameEngine {
     if (this.config.mode === 'tactical') {
       for (const ch of this.chunks) {
         for (const sub of ch.subSectors) {
+          if (sub.ownerId === factionId) {
+            reqPerSec += GAME_CONFIG.tactical.passiveRequisitionPerSubSectorPerSec;
+          }
           const b = sub.building;
           if (!b || b.ownerId !== factionId) continue;
           const def = getBuildingType(b.buildingId);
@@ -906,6 +913,26 @@ export class GameEngine {
   }
 
   private finalizeSubSectorCapture(sub: SubSectorRuntimeState, winner: FactionState) {
+    // Evaluate capture Requisition burst & PERFECT streak bonus before clearing race placements
+    const winnerPlacements = Object.values(sub.placedByFaction[winner.id] ?? {});
+    const avgPlacementAccuracy =
+      winnerPlacements.length > 0
+        ? winnerPlacements.reduce((sum, entry) => sum + entry.accuracyPct, 0) / winnerPlacements.length
+        : 0;
+    const hasPerfectStreakBonus =
+      winnerPlacements.length > 0 &&
+      (winnerPlacements.every((entry) => entry.tier === 'perfect') ||
+        (winner.streak >= GAME_CONFIG.tactical.perfectCaptureMinStreak &&
+          avgPlacementAccuracy >= GAME_CONFIG.scoring.tiers.perfect.minAccuracy));
+    const captureRequisition =
+      this.config.mode === 'tactical'
+        ? GAME_CONFIG.tactical.subSectorCaptureRequisition +
+          (hasPerfectStreakBonus ? GAME_CONFIG.tactical.perfectCaptureRequisitionBonus : 0)
+        : 0;
+    if (captureRequisition > 0) {
+      this.addFactionRequisition(winner.id, captureRequisition);
+    }
+
     sub.ownerId = winner.id;
     sub.claimedAtSec = this.elapsedSec;
     sub.captureFlashTimer = 1;
@@ -952,13 +979,23 @@ export class GameEngine {
     }
 
     this.spawnParticles(sub.data.centroid.x, sub.data.centroid.y, 28, winner.colorHex, 235);
+    if (winner.isPlayer && captureRequisition > 0) {
+      this.spawnPopup(
+        `+${captureRequisition} REQ`,
+        hasPerfectStreakBonus ? 'PERFECT STREAK' : undefined,
+        sub.data.centroid.x,
+        sub.data.centroid.y - 16,
+        this.theme.ui.warning,
+        1.05,
+      );
+    }
     this.spawnPopup(
       `${winner.callsign} CAPTURED!`,
       `${sub.data.code}${bldgBonusLabel} · +${GAME_CONFIG.scoring.subSectorCaptureBonus}`,
       sub.data.centroid.x,
-      sub.data.centroid.y,
+      winner.isPlayer && captureRequisition > 0 ? sub.data.centroid.y + 12 : sub.data.centroid.y,
       winner.colorHex,
-      1.1,
+      1.05,
     );
     if (winner.isPlayer) {
       soundEngine.playLiberation();
@@ -1161,6 +1198,7 @@ export class GameEngine {
   }
 
   buildAirportAt(factionId: string, worldPt: Point): boolean {
+    if (!this.features.enableAirportsAndJets) return false;
     if (this.getFactionRequisition(factionId) < COMBAT_CONFIG.airport.cost) return false;
     const check = this.canPlaceAirportAt(factionId, worldPt);
     if (!check.valid || !check.subSector) return false;
@@ -1193,6 +1231,7 @@ export class GameEngine {
   }
 
   toggleAirportPlacement() {
+    if (!this.features.enableAirportsAndJets) return;
     if (this.phase !== 'playing' || this.config.mode !== 'tactical') return;
     if (this.airportPlacementArmed) {
       this.airportPlacementArmed = false;
@@ -1224,7 +1263,7 @@ export class GameEngine {
     factionId: string,
     targetRef?: AircraftTargetRef | null,
   ): boolean {
-    if (this.config.mode !== 'tactical') return false;
+    if (!this.features.enableAirportsAndJets || this.config.mode !== 'tactical') return false;
     const spec = getAircraftType(aircraftId);
     const faction = this.getFaction(factionId);
     const airports = this.getFactionAirports(factionId);
@@ -1259,7 +1298,9 @@ export class GameEngine {
   }
 
   toggleAircraftAim(aircraftId: AircraftId) {
-    if (this.phase !== 'playing' || this.config.mode !== 'tactical') return;
+    if (!this.features.enableAirportsAndJets || this.phase !== 'playing' || this.config.mode !== 'tactical') {
+      return;
+    }
     if (this.aimingAircraftId === aircraftId) {
       this.aimingAircraftId = null;
       this.emitSnapshot(true);
@@ -1436,8 +1477,8 @@ export class GameEngine {
     const worldPt = this.screenClientToWorld(clientX, clientY);
     if (!worldPt) return;
 
-    // 1. Airport placement mode
-    if (this.airportPlacementArmed) {
+    // 1. Airport placement mode (gated by enableAirportsAndJets)
+    if (this.features.enableAirportsAndJets && this.airportPlacementArmed) {
       if (this.buildAirportAt(this.activeHumanFactionId, worldPt)) {
         this.airportPlacementArmed = false;
       }
@@ -1445,8 +1486,8 @@ export class GameEngine {
       return;
     }
 
-    // 2. Aircraft target lock mode
-    if (this.aimingAircraftId) {
+    // 2. Aircraft target lock mode (gated by enableAirportsAndJets)
+    if (this.features.enableAirportsAndJets && this.aimingAircraftId) {
       const targetSub = this.findSubSectorAt(worldPt);
       let ref: AircraftTargetRef | null = null;
       const enemyJet = this.airUnits.jets.find(
@@ -1849,7 +1890,7 @@ export class GameEngine {
   }
 
   private updateBotAirDoctrine(dt: number) {
-    if (this.config.mode !== 'tactical') return;
+    if (!isBotAirDoctrineEnabled(this.config.mode, this.features.enableAirportsAndJets)) return;
     const cap = GAME_CONFIG.airWing.maxJetsPerAirport;
     for (const bot of this.bots) {
       if (bot.stunTimerSec > 0) continue;
@@ -2056,23 +2097,25 @@ export class GameEngine {
           }
         }
         this.updateBots(dt);
-        this.updateBotAirDoctrine(dt);
         this.updateProjectiles(dt);
-        this.airUnits.update(dt, this.chunks, this.subSectorMap, {
-          onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
-          onDamageAirport: (apId, atk, raw, ap, mult) => this.damageAirport(apId, atk, raw, ap, mult),
-          onDamageBuilding: (subId, bId, atk, raw, ap, mult) =>
-            this.damageBuilding(subId, bId, atk, raw, ap, mult),
-          onJetDestroyed: (jet, reason) => {
-            soundEngine.playExplosion();
-            this.spawnParticles(jet.x, jet.y, 18, this.theme.ui.danger, 210);
-            this.spawnPopup(reason === 'fuel' ? 'FUEL EMPTY!' : 'SPLASH!', getAircraftType(jet.aircraftId).shortCode, jet.x, jet.y - 10, this.theme.ui.danger, 0.8);
-          },
-          onJetRelaunched: (jet) => this.spawnParticles(jet.x, jet.y, 8, jet.colorHex, 120),
-          onImpactVfx: (x, y, colorHex, kind) =>
-            this.spawnParticles(x, y, kind === 'tracer' ? 4 : 8, colorHex, kind === 'precision' ? 185 : 115),
-          onFireSfx: () => undefined,
-        });
+        if (this.features.enableAirportsAndJets) {
+          this.updateBotAirDoctrine(dt);
+          this.airUnits.update(dt, this.chunks, this.subSectorMap, {
+            onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
+            onDamageAirport: (apId, atk, raw, ap, mult) => this.damageAirport(apId, atk, raw, ap, mult),
+            onDamageBuilding: (subId, bId, atk, raw, ap, mult) =>
+              this.damageBuilding(subId, bId, atk, raw, ap, mult),
+            onJetDestroyed: (jet, reason) => {
+              soundEngine.playExplosion();
+              this.spawnParticles(jet.x, jet.y, 18, this.theme.ui.danger, 210);
+              this.spawnPopup(reason === 'fuel' ? 'FUEL EMPTY!' : 'SPLASH!', getAircraftType(jet.aircraftId).shortCode, jet.x, jet.y - 10, this.theme.ui.danger, 0.8);
+            },
+            onJetRelaunched: (jet) => this.spawnParticles(jet.x, jet.y, 8, jet.colorHex, 120),
+            onImpactVfx: (x, y, colorHex, kind) =>
+              this.spawnParticles(x, y, kind === 'tracer' ? 4 : 8, colorHex, kind === 'precision' ? 185 : 115),
+            onFireSfx: () => undefined,
+          });
+        }
         this.checkMatchCompletion();
       }
       this.updateEffects(dt);
@@ -2104,8 +2147,9 @@ export class GameEngine {
         : { x: 0, y: 0 };
 
     const activeHuman = this.getActiveHuman();
+    const airEnabled = this.features.enableAirportsAndJets;
     const airportPlacementValid =
-      this.airportPlacementArmed && this.pointerWorld
+      airEnabled && this.airportPlacementArmed && this.pointerWorld
         ? this.canPlaceAirportAt(this.activeHumanFactionId, this.pointerWorld).valid
         : false;
 
@@ -2121,8 +2165,8 @@ export class GameEngine {
       timeSec: this.animTimeSec,
       factions: this.factions,
       bots: this.bots,
-      jets: this.airUnits.jets,
-      projectiles: this.airUnits.projectiles,
+      jets: airEnabled ? this.airUnits.jets : [],
+      projectiles: airEnabled ? this.airUnits.projectiles : [],
       artilleryShells: this.projectileSystem.shells,
       popups: this.popups,
       particles: this.particles,
@@ -2133,9 +2177,9 @@ export class GameEngine {
       pointerWorld: this.pointerWorld,
       artilleryArmed: this.activeAbility === 'artillery-strike',
       repairArmed: this.repairArmed,
-      airportPlacementArmed: this.airportPlacementArmed,
+      airportPlacementArmed: airEnabled && this.airportPlacementArmed,
       airportPlacementValid,
-      aimingAircraftId: this.aimingAircraftId,
+      aimingAircraftId: airEnabled ? this.aimingAircraftId : null,
       shakeOffset,
       activeHumanId: activeHuman?.id ?? '',
       activeHumanColorHex: activeHuman?.colorHex ?? GAME_CONFIG.defaults.playerColorHex,
@@ -2258,22 +2302,25 @@ export class GameEngine {
       };
     });
 
-    const playerAirports = this.getFactionAirports(activeHuman.id);
+    const airEnabled = this.features.enableAirportsAndJets;
+    const playerAirports = airEnabled ? this.getFactionAirports(activeHuman.id) : [];
     const maxJetsPerAirport = GAME_CONFIG.airWing.maxJetsPerAirport;
     const playerHangarCap = playerAirports.length * maxJetsPerAirport;
-    const playerHangarUsed = playerAirports.reduce(
-      (sum, ap) => sum + this.airUnits.countByAirport(ap.id),
-      0,
-    );
-    const hasOpenHangar = playerAirports.some(
-      (ap) => this.airUnits.countByAirport(ap.id) < maxJetsPerAirport,
-    );
-    const hasBuildSlot = this.chunks.some(
-      (ch) =>
-        ch.airports.filter((a) => a.ownerId === activeHuman.id).length <
-          COMBAT_CONFIG.airport.maxPerChunkPerFaction &&
-        ch.subSectors.some((s) => s.ownerId === activeHuman.id && !ch.airports.some((a) => a.subSectorId === s.data.id)),
-    );
+    const playerHangarUsed = airEnabled
+      ? playerAirports.reduce((sum, ap) => sum + this.airUnits.countByAirport(ap.id), 0)
+      : 0;
+    const hasOpenHangar =
+      airEnabled && playerAirports.some((ap) => this.airUnits.countByAirport(ap.id) < maxJetsPerAirport);
+    const hasBuildSlot =
+      airEnabled &&
+      this.chunks.some(
+        (ch) =>
+          ch.airports.filter((a) => a.ownerId === activeHuman.id).length <
+            COMBAT_CONFIG.airport.maxPerChunkPerFaction &&
+          ch.subSectors.some(
+            (s) => s.ownerId === activeHuman.id && !ch.airports.some((a) => a.subSectorId === s.data.id),
+          ),
+      );
 
     const aircraft: AircraftSnapshot[] = AIRCRAFT_LIST.map((spec) => ({
       id: spec.id,
@@ -2284,10 +2331,10 @@ export class GameEngine {
       hotkey: spec.hotkey,
       cost: spec.cost,
       canAfford: req >= spec.cost,
-      canDeploy: this.config.mode === 'tactical' && hasOpenHangar && req >= spec.cost,
-      activeCount: this.airUnits.countByFactionAndType(activeHuman.id, spec.id),
-      refuelingCount: this.airUnits.countRefuelingByFactionAndType(activeHuman.id, spec.id),
-      isAiming: this.aimingAircraftId === spec.id,
+      canDeploy: airEnabled && this.config.mode === 'tactical' && hasOpenHangar && req >= spec.cost,
+      activeCount: airEnabled ? this.airUnits.countByFactionAndType(activeHuman.id, spec.id) : 0,
+      refuelingCount: airEnabled ? this.airUnits.countRefuelingByFactionAndType(activeHuman.id, spec.id) : 0,
+      isAiming: airEnabled && this.aimingAircraftId === spec.id,
       accentHex: spec.accentHex,
     }));
 
@@ -2314,7 +2361,7 @@ export class GameEngine {
         .map((f) => ({ id: f.id, callsign: f.callsign, colorHex: f.colorHex })),
       requisition: req,
       maxRequisition: GAME_CONFIG.tactical.maxRequisition,
-      reqPerSec: mods.reqPerSec,
+      reqPerSec: Number(mods.reqPerSec.toFixed(1)),
       playerAccuracyBonusPct: mods.accuracyBonusPct,
       playerScorePerSec: mods.scorePerSec,
       supportCostMultiplier: mods.supportCostMultiplier,
@@ -2322,15 +2369,16 @@ export class GameEngine {
       repairArmed: this.repairArmed,
       canRepair: this.canUseRepair(activeHuman.id),
       repairCost: COMBAT_CONFIG.repair.cost,
-      airportPlacementArmed: this.airportPlacementArmed,
-      aimingAircraftId: this.aimingAircraftId,
+      airportsAndJetsEnabled: airEnabled,
+      airportPlacementArmed: airEnabled && this.airportPlacementArmed,
+      aimingAircraftId: airEnabled ? this.aimingAircraftId : null,
       playerAirportCount: playerAirports.length,
       playerHangarUsed,
       playerHangarCap,
       maxJetsPerAirport,
       airportCost: COMBAT_CONFIG.airport.cost,
-      canBuildAirport: this.config.mode === 'tactical' && req >= COMBAT_CONFIG.airport.cost && hasBuildSlot,
-      activeEnemyJetCount: this.airUnits.jets.filter((j) => j.ownerId !== activeHuman.id).length,
+      canBuildAirport: airEnabled && this.config.mode === 'tactical' && req >= COMBAT_CONFIG.airport.cost && hasBuildSlot,
+      activeEnemyJetCount: airEnabled ? this.airUnits.jets.filter((j) => j.ownerId !== activeHuman.id).length : 0,
       aircraft,
       selectedSubSector,
       selectedLine: this.drag
@@ -2384,20 +2432,34 @@ export class GameEngine {
     this.addFactionRequisition(factionId, amount);
   }
 
+  getActivePopups(): FloatingPopup[] {
+    return this.popups;
+  }
+
   stepSimulationForTest(dt: number) {
     if (this.phase === 'playing') {
       this.elapsedSec += dt;
+      if (this.config.mode === 'tactical') {
+        for (const f of this.factions) {
+          const mods = this.getFactionModifiers(f.id);
+          if (mods.reqPerSec > 0) this.addFactionRequisition(f.id, mods.reqPerSec * dt);
+          if (mods.scorePerSec > 0) f.score += mods.scorePerSec * dt;
+        }
+      }
+      this.updateBotAirDoctrine(dt);
     }
     this.updateProjectiles(dt);
-    this.airUnits.update(dt, this.chunks, this.subSectorMap, {
-      onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
-      onDamageAirport: (apId, atk, raw, ap, mult) => this.damageAirport(apId, atk, raw, ap, mult),
-      onDamageBuilding: (subId, bId, atk, raw, ap, mult) =>
-        this.damageBuilding(subId, bId, atk, raw, ap, mult),
-      onJetDestroyed: () => undefined,
-      onImpactVfx: () => undefined,
-      onFireSfx: () => undefined,
-    });
+    if (this.features.enableAirportsAndJets) {
+      this.airUnits.update(dt, this.chunks, this.subSectorMap, {
+        onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
+        onDamageAirport: (apId, atk, raw, ap, mult) => this.damageAirport(apId, atk, raw, ap, mult),
+        onDamageBuilding: (subId, bId, atk, raw, ap, mult) =>
+          this.damageBuilding(subId, bId, atk, raw, ap, mult),
+        onJetDestroyed: () => undefined,
+        onImpactVfx: () => undefined,
+        onFireSfx: () => undefined,
+      });
+    }
     this.checkMatchCompletion();
     this.emitSnapshot(true);
   }

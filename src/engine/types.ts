@@ -1,6 +1,6 @@
 import type { AircraftId } from '@/src/config/aircraft';
 import type { BuildingId } from '@/src/config/buildings';
-import type { CombatantType, DifficultyId, GameModeId, AccuracyTier } from '@/src/config/gameConfig';
+import type { CombatantType, DifficultyId, GameFeatures, GameModeId, AccuracyTier } from '@/src/config/gameConfig';
 import type { AbilityId } from '@/src/config/tacticalRegistry';
 import type { GraphicsPreferences } from '@/src/config/graphicsConfig';
 import type { ChunkArchetype } from '@/src/config/worldConfig';
@@ -444,6 +444,7 @@ export interface EngineSnapshot {
   repairArmed: boolean;
   canRepair: boolean;
   repairCost: number;
+  airportsAndJetsEnabled: boolean;
   airportPlacementArmed: boolean;
   aimingAircraftId: AircraftId | null;
   playerAirportCount: number;
@@ -475,6 +476,7 @@ export interface MatchConfig {
   worldSeed: number;
   themeId: string;
   graphics?: GraphicsPreferences;
+  features?: Partial<GameFeatures>;
   roster: RosterSlot[];
 }
 
