@@ -1,0 +1,81 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+:root {
+  --sd-bg: #090d16;
+  --sd-surface: #0f172a;
+  --sd-surface-alt: #152038;
+  --sd-border: rgba(148, 163, 184, 0.22);
+  --sd-border-strong: rgba(226, 232, 240, 0.36);
+  --sd-text: #f1f5f9;
+  --sd-text-muted: #94a3b8;
+  --sd-danger: #ef4444;
+  --sd-success: #22c55e;
+  --sd-warning: #f59e0b;
+  --sd-chamfer: 10px;
+  --sd-accent: #facc15;
+  --sd-accent-glow: rgba(250, 204, 21, 0.48);
+  --sd-accent-soft: rgba(250, 204, 21, 0.24);
+  --sd-accent-text: #0b0f17;
+  --sd-accent-border: rgba(250, 204, 21, 0.85);
+  --sd-grid: rgba(148, 163, 184, 0.14);
+  --sd-overlay: rgba(2, 6, 23, 0.82);
+}
+
+html,
+body {
+  background-color: var(--sd-bg);
+  color: var(--sd-text);
+  font-family: var(--font-manrope), system-ui, sans-serif;
+  overflow-x: hidden;
+}
+
+.sd-display {
+  font-family: var(--font-barlow-condensed), system-ui, sans-serif;
+  letter-spacing: 0.02em;
+}
+
+.sd-mono {
+  font-family: var(--font-jetbrains-mono), ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.sd-chamfer {
+  clip-path: polygon(
+    var(--sd-chamfer) 0,
+    100% 0,
+    100% calc(100% - var(--sd-chamfer)),
+    calc(100% - var(--sd-chamfer)) 100%,
+    0 100%,
+    0 var(--sd-chamfer)
+  );
+}
+
+.sd-chamfer-sm {
+  clip-path: polygon(
+    6px 0,
+    100% 0,
+    100% calc(100% - 6px),
+    calc(100% - 6px) 100%,
+    0 100%,
+    0 6px
+  );
+}
+
+.sd-bg-grid {
+  background-color: var(--sd-bg);
+  background-image:
+    linear-gradient(to right, var(--sd-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--sd-grid) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

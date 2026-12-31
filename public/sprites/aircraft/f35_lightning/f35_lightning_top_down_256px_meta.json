@@ -1,0 +1,49 @@
+{
+  "vehicleId": "f35_lightning",
+  "directionMode": "top_down",
+  "directions": [
+    "TOP"
+  ],
+  "frameSize": 256,
+  "framesPerAnim": 6,
+  "teamColorMask": "lines_only",
+  "maskKeyColor": "#00ff00",
+  "sheets": [
+    {
+      "animation": "parked_open",
+      "file": "f35_lightning_parked_open_top_down_256px.png",
+      "durationSec": 2,
+      "cols": 6,
+      "rows": 1,
+      "width": 1536,
+      "height": 256
+    },
+    {
+      "animation": "fly_cruise",
+      "file": "f35_lightning_fly_cruise_top_down_256px.png",
+      "durationSec": 2.8,
+      "cols": 6,
+      "rows": 1,
+      "width": 1536,
+      "height": 256
+    },
+    {
+      "animation": "fly_boost",
+      "file": "f35_lightning_fly_boost_top_down_256px.png",
+      "durationSec": 1.4,
+      "cols": 6,
+      "rows": 1,
+      "width": 1536,
+      "height": 256
+    },
+    {
+      "animation": "death_crash",
+      "file": "f35_lightning_death_crash_top_down_256px.png",
+      "durationSec": 2.2,
+      "cols": 6,
+      "rows": 1,
+      "width": 1536,
+      "height": 256
+    }
+  ]
+}

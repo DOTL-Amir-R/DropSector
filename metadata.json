@@ -1,0 +1,6 @@
+{
+  "name": "Sector Drop",
+  "description": "A fast-paced territory capture game with procedural coastlines, AI rivals, air wings, and ballistic artillery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
