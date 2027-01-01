@@ -46,7 +46,7 @@ function rollIntBetween(rng: () => number, min: number, max: number): number {
   return Math.floor(randomBetween(rng, min, max + 0.999));
 }
 
-function generateOrganicLandmassPolygon(
+export function generateOrganicLandmassPolygon(
   center: Point,
   baseRadius: number,
   rng: () => number,

@@ -42,6 +42,7 @@ import type { RosterSlot } from '@/src/engine/types';
 import { generateWorld } from '@/src/engine/worldGenerator';
 import { sessionStore } from '@/src/store/sessionStore';
 import { ArchipelagoPreview } from './ArchipelagoPreviewCanvas';
+import { GameModeSwitcher } from './GameModeSwitcher';
 import { GraphicsModeSelector } from './GraphicsModeSelector';
 import { TacticalFrame } from './TacticalFrame';
 
@@ -313,6 +314,9 @@ export function LobbyClient() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Config-driven Modes / Events Menu */}
+            <GameModeSwitcher activeModeId="sector-drop" />
+
             {/* Solo / Multiplayer Segmented Toggle */}
             <div
               className="sd-chamfer-sm flex border p-0.5"
