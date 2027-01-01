@@ -1,8 +1,19 @@
+import { computeAbilityRatioCost, computeStructureCost } from './economyConfig';
+
 export interface AirportPadOffset {
   index: number;
   label: string;
   x: number;
   y: number;
+}
+
+export interface StructureCombatConfig {
+  cost: number;
+  maxHp: number;
+  armor: number;
+  maxPerChunkPerFaction: number;
+  minPlacementClearancePx: number;
+  requiresCoastline: boolean;
 }
 
 export interface CombatConfig {
@@ -44,6 +55,18 @@ export interface CombatConfig {
       padOffsets: readonly AirportPadOffset[];
     };
   };
+  aaTurret: StructureCombatConfig & {
+    rangePx: number;
+    damage: number;
+    armorPiercing: number;
+    fireRateSec: number;
+  };
+  barracks: StructureCombatConfig & {
+    maxSquadsPerBarracks: number;
+  };
+  navalYard: StructureCombatConfig & {
+    maxShipsPerYard: number;
+  };
   building: {
     defaultMaxHp: number;
     defaultArmor: number;
@@ -60,14 +83,15 @@ export interface CombatConfig {
 
 export const COMBAT_CONFIG: CombatConfig = {
   subSector: {
-    baseHp: 180,
-    baseArmor: 22,
+    // Tuned so 1 Infantry Squad (20 raw, 0.5 AP, 0.5s rate -> 20.0 effective DPS) takes exactly 10.0s
+    baseHp: 200,
+    baseArmor: 20,
     aegisBonusHp: 50,
-    aegisBonusArmor: 22,
+    aegisBonusArmor: 20,
     hatchDimFloor: 0.4,
   },
   artillery: {
-    // 145 raw @ 0.5 AP -> 134 vs standard (2-hit breach), 123 vs Aegis-shielded (2-hit after shield break)
+    // 145 raw @ 0.5 AP -> 135 vs standard (2-hit breach), 125 vs Aegis-shielded
     rawDamage: 145,
     armorPiercing: 0.5,
     speedPxPerSec: 680,
@@ -76,12 +100,12 @@ export const COMBAT_CONFIG: CombatConfig = {
     trailMaxPoints: 18,
   },
   repair: {
-    cost: 40,
+    cost: computeAbilityRatioCost('repair'),
     healFraction: 0.5,
     hotkey: 'H',
   },
   airport: {
-    cost: 120,
+    cost: computeStructureCost(),
     maxHp: 180,
     armor: 25,
     maxPerChunkPerFaction: 2,
@@ -101,6 +125,36 @@ export const COMBAT_CONFIG: CombatConfig = {
         { index: 3, label: 'P4', x: 27, y: 17 },
       ],
     },
+  },
+  aaTurret: {
+    cost: computeStructureCost(),
+    maxHp: 140,
+    armor: 18,
+    maxPerChunkPerFaction: 4,
+    minPlacementClearancePx: 22,
+    requiresCoastline: false,
+    rangePx: 235,
+    damage: 30,
+    armorPiercing: 0.55,
+    fireRateSec: 0.55,
+  },
+  barracks: {
+    cost: computeStructureCost(),
+    maxHp: 165,
+    armor: 20,
+    maxPerChunkPerFaction: 3,
+    minPlacementClearancePx: 24,
+    requiresCoastline: false,
+    maxSquadsPerBarracks: 4,
+  },
+  navalYard: {
+    cost: computeStructureCost(),
+    maxHp: 190,
+    armor: 22,
+    maxPerChunkPerFaction: 2,
+    minPlacementClearancePx: 22,
+    requiresCoastline: true,
+    maxShipsPerYard: 4,
   },
   building: {
     defaultMaxHp: 220,

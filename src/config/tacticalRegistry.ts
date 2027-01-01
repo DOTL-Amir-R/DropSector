@@ -1,3 +1,5 @@
+import { computeAbilityRatioCost } from './economyConfig';
+
 export type AbilityId = 'artillery-strike' | 'emp-jammer' | 'sector-snap';
 
 export interface IAbilityContext {
@@ -34,7 +36,7 @@ export const ABILITY_REGISTRY: Record<AbilityId, IAbility> = {
     id: 'artillery-strike',
     label: 'Artillery Strike',
     shortLabel: 'Artillery',
-    cost: 100,
+    cost: computeAbilityRatioCost('artilleryStrike'),
     hotkey: 'Q',
     description: 'Fires ballistic shell from nearest friendly sector onto an enemy sector',
     requiresTarget: true,
@@ -54,7 +56,7 @@ export const ABILITY_REGISTRY: Record<AbilityId, IAbility> = {
     id: 'emp-jammer',
     label: 'EMP Jammer',
     shortLabel: 'EMP',
-    cost: 75,
+    cost: computeAbilityRatioCost('empJammer'),
     hotkey: 'F',
     description: 'Stun all AI rivals for 4s',
     requiresTarget: false,
@@ -68,7 +70,7 @@ export const ABILITY_REGISTRY: Record<AbilityId, IAbility> = {
     id: 'sector-snap',
     label: 'Sector Snap',
     shortLabel: 'Snap',
-    cost: 55,
+    cost: computeAbilityRatioCost('sectorSnap'),
     hotkey: 'E',
     description: 'Auto-snap next border line',
     requiresTarget: false,

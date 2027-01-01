@@ -93,3 +93,61 @@ export const BUILDING_LIST: IBuildingType[] = Object.values(BUILDING_REGISTRY);
 export function getBuildingType(id: BuildingId): IBuildingType {
   return BUILDING_REGISTRY[id];
 }
+
+export type BuildableStructureId = 'airport' | 'barracks' | 'naval-yard' | 'aa-turret';
+
+export interface IBuildableStructureMeta {
+  id: BuildableStructureId;
+  name: string;
+  shortCode: string;
+  hotkey: string;
+  description: string;
+  requiresCoastline: boolean;
+  accentHex: string;
+}
+
+export const STRUCTURE_REGISTRY: Record<BuildableStructureId, IBuildableStructureMeta> = {
+  airport: {
+    id: 'airport',
+    name: 'Airbase',
+    shortCode: 'AIR',
+    hotkey: '1',
+    description: '4-pad runway producing & servicing F-15, F-22, and F-35 fighter jets.',
+    requiresCoastline: false,
+    accentHex: '#FACC15',
+  },
+  barracks: {
+    id: 'barracks',
+    name: 'Barracks',
+    shortCode: 'BAR',
+    hotkey: '2',
+    description: 'Trains 10-dot Infantry Squads for ground assault & amphibious ops.',
+    requiresCoastline: false,
+    accentHex: '#22C55E',
+  },
+  'naval-yard': {
+    id: 'naval-yard',
+    name: 'Naval Yard',
+    shortCode: 'NAV',
+    hotkey: '3',
+    description: 'Coastline-only dock launching Transporters, Frigates, Destroyers & Carriers.',
+    requiresCoastline: true,
+    accentHex: '#38BDF8',
+  },
+  'aa-turret': {
+    id: 'aa-turret',
+    name: 'AA Turret',
+    shortCode: 'AA',
+    hotkey: '4',
+    description: 'Automated air-defense battery tracking and intercepting enemy jets.',
+    requiresCoastline: false,
+    accentHex: '#F43F5E',
+  },
+};
+
+export const STRUCTURE_LIST: IBuildableStructureMeta[] = Object.values(STRUCTURE_REGISTRY);
+
+export function getStructureMeta(id: BuildableStructureId): IBuildableStructureMeta {
+  return STRUCTURE_REGISTRY[id];
+}
+

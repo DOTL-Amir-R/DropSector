@@ -14,17 +14,31 @@ import {
   SPRITE_CONFIG,
 } from '../config/graphicsConfig';
 import { GAME_CONFIG } from '../config/gameConfig';
+import {
+  BASE_SECTOR_INCOME_PER_SEC,
+  computeStructureCost,
+  computeUnitCost,
+  sanitizeMatchDurationSec,
+} from '../config/economyConfig';
+import { getNavalUnitType } from '../config/navalUnits';
+import { getGroundUnitType } from '../config/units';
 import { WORLD_CONFIG } from '../config/worldConfig';
 import { isBotAirDoctrineEnabled } from './botController';
 import { calculateEffectiveDamage, computeSubSectorMaxStats } from './combatMath';
 import { CameraController } from './camera';
 import { GameEngine } from './GameEngine';
+import { GroundUnitController } from './groundUnitController';
 import { pointInPolygon } from './geometry';
 import { ENTITY_RENDERERS, resolveEntityRenderer } from './renderers';
 import { computeSpriteFrameIndex } from './spriteManager';
 import { hexToRgbTuple, recolorGreenMaskPixel } from './spriteRecolor';
 import { generateWorld } from './worldGenerator';
 import type { MatchConfig } from './types';
+import { CommandRegistry } from '../../backend/core/CommandRegistry';
+import { RoomManagerService } from '../../backend/core/RoomManagerService';
+import { SectorRoomEngine } from '../../backend/core/SectorRoomEngine';
+import { InMemoryRoomRepository } from '../../backend/persistence/RoomRepository';
+import type { SectorRoomState } from '../../backend/types';
 
 function makeTestConfig(seed = 408219, features?: MatchConfig['features']): MatchConfig {
   return {
@@ -819,10 +833,10 @@ test('ballistic artillery requires friendly sector, launches from nearest origin
 });
 
 test('enableAirportsAndJets=false disables human and AI airports/jets while keeping artillery, EMP, and repair active', () => {
-  assert.equal(GAME_CONFIG.features.enableAirportsAndJets, false);
-  assert.equal(isBotAirDoctrineEnabled('tactical', GAME_CONFIG.features.enableAirportsAndJets), false);
+  assert.equal(GAME_CONFIG.features.enableAirportsAndJets, true);
+  assert.equal(isBotAirDoctrineEnabled('tactical', false), false);
 
-  const engine = new GameEngine(makeTestConfig(707070));
+  const engine = new GameEngine(makeTestConfig(707070, { enableAirportsAndJets: false }));
   engine.startMatch();
   engine.grantRequisitionForTest('player-1', 400);
   engine.grantRequisitionForTest('bot-1', 400);
@@ -958,4 +972,696 @@ test('mobile viewport camera allows full 2048x2048 overview fit and pinchZoomAt 
   assert.ok(Math.abs(worldAfter.y - worldBefore.y) < 1e-3);
   assert.ok(cam.zoom > overviewFit * 1.4);
 });
+
+test('CommandRegistry validates and routes PLACE_LINE, FIRE_ARTILLERY, REPAIR_SECTOR, and USE_EMP', () => {
+  const registry = new CommandRegistry();
+  const recorded: string[] = [];
+
+  const mockEngine = {
+    placeBorderLineFromCommand: (slot: string, p: { subSectorId: string; segmentId: number | string; accuracyTier: string }) => {
+      recorded.push(`PLACE:${slot}:${p.subSectorId}:${p.segmentId}:${p.accuracyTier}`);
+      return { accepted: true };
+    },
+    fireArtilleryFromCommand: (slot: string, p: { targetSubSectorId: string }) => {
+      recorded.push(`ART:${slot}:${p.targetSubSectorId}`);
+      return { accepted: true };
+    },
+    repairSectorFromCommand: (slot: string, p: { subSectorId: string }) => {
+      recorded.push(`REPAIR:${slot}:${p.subSectorId}`);
+      return { accepted: true };
+    },
+    useEmpFromCommand: (slot: string, p: { targetFactionId?: string }) => {
+      recorded.push(`EMP:${slot}:${p.targetFactionId ?? 'ALL'}`);
+      return { accepted: true };
+    },
+  } as unknown as SectorRoomEngine;
+
+  assert.equal(
+    registry.executePacket(
+      {
+        id: 'c1',
+        roomCode: 'TST101',
+        senderSlot: 'slot-1',
+        clientTimestamp: Date.now(),
+        type: 'PLACE_LINE',
+        payload: { subSectorId: 'sub-0', segmentId: 0, accuracyTier: 'PERFECT', accuracyPct: 98 },
+      },
+      mockEngine,
+    ).accepted,
+    true,
+  );
+  assert.equal(
+    registry.executePacket(
+      {
+        id: 'c2',
+        roomCode: 'TST101',
+        senderSlot: 'slot-1',
+        clientTimestamp: Date.now(),
+        type: 'FIRE_ARTILLERY',
+        payload: { targetX: 400, targetY: 500, targetSubSectorId: 'sub-1' },
+      },
+      mockEngine,
+    ).accepted,
+    true,
+  );
+  assert.equal(
+    registry.executePacket(
+      {
+        id: 'c3',
+        roomCode: 'TST101',
+        senderSlot: 'slot-1',
+        clientTimestamp: Date.now(),
+        type: 'REPAIR_SECTOR',
+        payload: { subSectorId: 'sub-0' },
+      },
+      mockEngine,
+    ).accepted,
+    true,
+  );
+  assert.equal(
+    registry.executePacket(
+      {
+        id: 'c4',
+        roomCode: 'TST101',
+        senderSlot: 'slot-1',
+        clientTimestamp: Date.now(),
+        type: 'USE_EMP',
+        payload: {},
+      },
+      mockEngine,
+    ).accepted,
+    true,
+  );
+  assert.equal(
+    registry.executePacket(
+      {
+        id: 'bad',
+        roomCode: 'TST101',
+        senderSlot: 'slot-1',
+        clientTimestamp: Date.now(),
+        type: 'PLACE_LINE',
+        payload: { subSectorId: '', segmentId: 0, accuracyTier: 'PERFECT' },
+      },
+      mockEngine,
+    ).accepted,
+    false,
+  );
+
+  assert.deepEqual(recorded, [
+    'PLACE:slot-1:sub-0:0:PERFECT',
+    'ART:slot-1:sub-1',
+    'REPAIR:slot-1:sub-0',
+    'EMP:slot-1:ALL',
+  ]);
+});
+
+test('SectorRoomEngine enforces authoritative capture, artillery, repair, EMP, countdown, and syncs GameEngine', () => {
+  const now = Date.now();
+  const roomState: SectorRoomState = {
+    code: 'MP4242',
+    roomName: 'ALPHA TEST',
+    isPrivate: false,
+    hostSlot: 'slot-1',
+    hostClientId: 'host-cli',
+    status: 'playing',
+    mode: 'tactical',
+    mapId: 'balanced-theatre',
+    worldSeed: 408219,
+    matchDurationSec: 300,
+    slots: {
+      'slot-1': {
+        slot: 'slot-1',
+        type: 'human',
+        name: 'ALPHA',
+        colorHex: '#FACC15',
+        difficulty: 'medium',
+        ready: true,
+        connected: true,
+        lastSeenAt: now,
+        clientId: 'host-cli',
+      },
+      'slot-2': {
+        slot: 'slot-2',
+        type: 'human',
+        name: 'BRAVO',
+        colorHex: '#38BDF8',
+        difficulty: 'medium',
+        ready: true,
+        connected: true,
+        lastSeenAt: now,
+        clientId: 'guest-cli',
+      },
+      'slot-3': {
+        slot: 'slot-3',
+        type: 'ai',
+        name: 'SCARLET',
+        colorHex: '#F43F5E',
+        difficulty: 'medium',
+        ready: true,
+        connected: true,
+        lastSeenAt: now,
+      },
+      'slot-4': null,
+    },
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const serverEngine = new SectorRoomEngine('MP4242', roomState);
+  const clientEngine = new GameEngine({
+    mode: 'tactical',
+    mapId: 'balanced-theatre',
+    worldSeed: 408219,
+    themeId: 'war-table',
+    roster: [
+      { id: 'slot-1', type: 'human', name: 'ALPHA', colorHex: '#FACC15', difficulty: 'medium' },
+      { id: 'slot-2', type: 'human', name: 'BRAVO', colorHex: '#38BDF8', difficulty: 'medium' },
+      { id: 'slot-3', type: 'ai', name: 'SCARLET', colorHex: '#F43F5E', difficulty: 'medium' },
+    ],
+    multiplayer: { roomCode: 'MP4242', localSlot: 'slot-1' },
+  });
+  clientEngine.startMatch();
+
+  const allSubs = clientEngine.getAllSubSectors();
+  const alphaSub = allSubs[0];
+  const bravoSub = allSubs.find((s) => s.building?.buildingId !== 'aegis-shield' && s.data.id !== alphaSub.data.id)!;
+
+  // Give both players initial Req via partial line placements & passive ticks
+  for (let t = 0; t < 20; t++) serverEngine.stepTick(0.25);
+
+  // Bravo places line 0 on alphaSub -> stays unowned until 100%
+  assert.equal(
+    serverEngine.applyCommand({
+      id: 'p0',
+      roomCode: 'MP4242',
+      senderSlot: 'slot-2',
+      clientTimestamp: now,
+      type: 'PLACE_LINE',
+      payload: { subSectorId: alphaSub.data.id, segmentId: 0, accuracyTier: 'GOOD', accuracyPct: 80 },
+    }).accepted,
+    true,
+  );
+
+  // Alpha places all lines on alphaSub -> captures and clears Bravo's partial lines
+  for (let i = 0; i < alphaSub.data.borderLines.length; i++) {
+    const res = serverEngine.applyCommand({
+      id: `a-${i}`,
+      roomCode: 'MP4242',
+      senderSlot: 'slot-1',
+      clientTimestamp: now,
+      type: 'PLACE_LINE',
+      payload: { subSectorId: alphaSub.data.id, segmentId: i, accuracyTier: 'PERFECT', accuracyPct: 98 },
+    });
+    assert.equal(res.accepted, true);
+  }
+
+  // Bravo captures bravoSub
+  for (let i = 0; i < bravoSub.data.borderLines.length; i++) {
+    serverEngine.applyCommand({
+      id: `b-${i}`,
+      roomCode: 'MP4242',
+      senderSlot: 'slot-2',
+      clientTimestamp: now,
+      type: 'PLACE_LINE',
+      payload: { subSectorId: bravoSub.data.id, segmentId: i, accuracyTier: 'PERFECT', accuracyPct: 96 },
+    });
+  }
+
+  // Sync delta to GameEngine and verify local client mirrors ownership & Req
+  const captureDelta = serverEngine.buildStateDelta();
+  clientEngine.applyServerStateDelta(captureDelta);
+  assert.equal(alphaSub.ownerId, 'slot-1');
+  assert.equal(bravoSub.ownerId, 'slot-2');
+  assert.equal(Object.keys(alphaSub.placedByFaction).length, 0);
+
+  // Alpha fires artillery at Bravo's sub-sector -> shell spawns in flight, then hits on stepTick
+  const artRes = serverEngine.applyCommand({
+    id: 'art-1',
+    roomCode: 'MP4242',
+    senderSlot: 'slot-1',
+    clientTimestamp: now,
+    type: 'FIRE_ARTILLERY',
+    payload: {
+      targetX: bravoSub.data.centroid.x,
+      targetY: bravoSub.data.centroid.y,
+      targetSubSectorId: bravoSub.data.id,
+    },
+  });
+  assert.equal(artRes.accepted, true);
+  const flightDelta = serverEngine.buildStateDelta();
+  assert.equal(flightDelta.artilleryShells.length, 1);
+  clientEngine.applyServerStateDelta(flightDelta);
+  assert.equal(clientEngine.getArtilleryShells().length, 1);
+
+  for (let t = 0; t < 20; t++) serverEngine.stepTick(0.2);
+  const postImpactDelta = serverEngine.buildStateDelta();
+  assert.equal(postImpactDelta.artilleryShells.length, 0);
+  const serverBravoSnap = postImpactDelta.subSectors.find((s) => s.id === bravoSub.data.id)!;
+  assert.ok(serverBravoSnap.hp < serverBravoSnap.maxHp || serverBravoSnap.shieldCharges === 0);
+
+  // Alpha deploys EMP -> Bravo's repair command is blocked while EMP disrupted
+  const empRes = serverEngine.applyCommand({
+    id: 'emp-1',
+    roomCode: 'MP4242',
+    senderSlot: 'slot-1',
+    clientTimestamp: now,
+    type: 'USE_EMP',
+    payload: {},
+  });
+  assert.equal(empRes.accepted, true);
+  const blockedRepair = serverEngine.applyCommand({
+    id: 'rep-blocked',
+    roomCode: 'MP4242',
+    senderSlot: 'slot-2',
+    clientTimestamp: now,
+    type: 'REPAIR_SECTOR',
+    payload: { subSectorId: bravoSub.data.id },
+  });
+  assert.equal(blockedRepair.accepted, false);
+
+  // Wait out 4s EMP window -> Bravo can repair its damaged sector
+  for (let t = 0; t < 22; t++) serverEngine.stepTick(0.2);
+  const repairRes = serverEngine.applyCommand({
+    id: 'rep-ok',
+    roomCode: 'MP4242',
+    senderSlot: 'slot-2',
+    clientTimestamp: now,
+    type: 'REPAIR_SECTOR',
+    payload: { subSectorId: bravoSub.data.id },
+  });
+  assert.equal(repairRes.accepted, true);
+
+  // Step remaining time to matchDurationSec (300s) -> match ends cleanly with summary
+  let ended = false;
+  let finalSummary = undefined;
+  for (let i = 0; i < 1500; i++) {
+    const step = serverEngine.stepTick(0.25);
+    if (step.ended) {
+      ended = true;
+      finalSummary = step.summary;
+      break;
+    }
+  }
+  assert.equal(ended, true);
+  assert.ok(finalSummary && finalSummary.standings.length === 3);
+});
+
+test('RoomManagerService enforces private scrypt passwords, host controls, bot slots, and room close', async () => {
+  const manager = new RoomManagerService(new InMemoryRoomRepository(), {
+    enableAuthoritativeSimulation: false,
+  });
+
+  // 1. Private room creation must require password and hide passwordHash in serialized meta
+  const invalidPrivate = await manager.dispatchAction({
+    action: 'CREATE_ROOM',
+    clientId: 'host-1',
+    hostName: 'HOST',
+    isPrivate: true,
+    password: 'a',
+  });
+  assert.equal(invalidPrivate.status, 400);
+
+  const created = await manager.dispatchAction({
+    action: 'CREATE_ROOM',
+    clientId: 'host-1',
+    hostName: 'HOST',
+    roomName: 'VAULT',
+    isPrivate: true,
+    password: 'alpha-pass',
+    mode: 'tactical',
+    mapId: 'balanced-theatre',
+    worldSeed: 123456,
+  });
+  assert.equal(created.status, 200);
+  const roomCode = created.body.code!;
+  assert.ok(created.body.room);
+  assert.equal(created.body.room!.isPrivate, true);
+  assert.equal('passwordHash' in (created.body.room as unknown as Record<string, unknown>), false);
+
+  // 2. Joining private room without or with wrong password fails with 403 requiresPassword
+  const missingPw = await manager.dispatchAction({
+    action: 'JOIN_ROOM',
+    code: roomCode,
+    clientId: 'guest-1',
+    guestName: 'GUEST',
+  });
+  assert.equal(missingPw.status, 403);
+  assert.equal(missingPw.body.requiresPassword, true);
+
+  const wrongPw = await manager.dispatchAction({
+    action: 'JOIN_ROOM',
+    code: roomCode,
+    clientId: 'guest-1',
+    guestName: 'GUEST',
+    password: 'wrong',
+  });
+  assert.equal(wrongPw.status, 403);
+  assert.equal(wrongPw.body.requiresPassword, true);
+
+  const joined = await manager.dispatchAction({
+    action: 'JOIN_ROOM',
+    code: roomCode,
+    clientId: 'guest-1',
+    guestName: 'GUEST',
+    password: 'alpha-pass',
+  });
+  assert.equal(joined.status, 200);
+  assert.equal(joined.body.slot, 'slot-2');
+
+  // 3. Non-host cannot add AI bot, launch, or close room (403)
+  const nonHostBot = await manager.dispatchAction({
+    action: 'UPDATE_SLOT',
+    code: roomCode,
+    clientId: 'guest-1',
+    slot: 'slot-2',
+    targetSlot: 'slot-3',
+    slotType: 'ai',
+  });
+  assert.equal(nonHostBot.status, 403);
+
+  const nonHostLaunch = await manager.dispatchAction({
+    action: 'LAUNCH_MATCH',
+    code: roomCode,
+    clientId: 'guest-1',
+    slot: 'slot-2',
+  });
+  assert.equal(nonHostLaunch.status, 403);
+
+  // 4. Host adds an AI bot to slot-3, guest readies up, host launches
+  const hostBot = await manager.dispatchAction({
+    action: 'UPDATE_SLOT',
+    code: roomCode,
+    clientId: 'host-1',
+    slot: 'slot-1',
+    targetSlot: 'slot-3',
+    slotType: 'ai',
+    difficulty: 'hard',
+  });
+  assert.equal(hostBot.status, 200);
+  assert.equal(hostBot.body.room?.slots['slot-3']?.type, 'ai');
+  assert.equal(hostBot.body.room?.slots['slot-3']?.difficulty, 'hard');
+
+  await manager.dispatchAction({
+    action: 'UPDATE_SLOT',
+    code: roomCode,
+    clientId: 'guest-1',
+    slot: 'slot-2',
+    targetSlot: 'slot-2',
+    ready: true,
+  });
+
+  const launched = await manager.dispatchAction({
+    action: 'LAUNCH_MATCH',
+    code: roomCode,
+    clientId: 'host-1',
+    slot: 'slot-1',
+  });
+  assert.equal(launched.status, 200);
+  assert.equal(launched.body.type, 'MATCH_LAUNCHED');
+  assert.equal(launched.body.room?.status, 'playing');
+  assert.ok(launched.body.delta);
+
+  // 5. Host closes room cleanly
+  const nonHostClose = await manager.dispatchAction({
+    action: 'CLOSE_ROOM',
+    code: roomCode,
+    clientId: 'guest-1',
+    slot: 'slot-2',
+  });
+  assert.equal(nonHostClose.status, 403);
+
+  const hostClose = await manager.dispatchAction({
+    action: 'CLOSE_ROOM',
+    code: roomCode,
+    clientId: 'host-1',
+    slot: 'slot-1',
+  });
+  assert.equal(hostClose.status, 200);
+  assert.equal(hostClose.body.roomClosed, true);
+  assert.equal(manager.getRoom(roomCode), null);
+});
+
+test('economyConfig enforces ratio-driven costs and configurable match duration sanitization', () => {
+  assert.equal(BASE_SECTOR_INCOME_PER_SEC, 10);
+  const structureCost = computeStructureCost();
+  assert.equal(structureCost, 10 * BASE_SECTOR_INCOME_PER_SEC);
+  assert.equal(COMBAT_CONFIG.airport.cost, structureCost);
+  assert.equal(COMBAT_CONFIG.barracks.cost, structureCost);
+  assert.equal(COMBAT_CONFIG.navalYard.cost, structureCost);
+  assert.equal(COMBAT_CONFIG.aaTurret.cost, structureCost);
+
+  assert.equal(getGroundUnitType('infantry-squad').cost, 5 * BASE_SECTOR_INCOME_PER_SEC);
+  assert.equal(getNavalUnitType('transporter').cost, 6 * BASE_SECTOR_INCOME_PER_SEC);
+  assert.equal(getAircraftType('f-15').cost, 7 * BASE_SECTOR_INCOME_PER_SEC);
+  assert.equal(getNavalUnitType('aa-frigate').cost, 8 * BASE_SECTOR_INCOME_PER_SEC);
+  assert.equal(getAircraftType('f-22').cost, 9 * BASE_SECTOR_INCOME_PER_SEC);
+  assert.equal(getNavalUnitType('warship').cost, 10 * BASE_SECTOR_INCOME_PER_SEC);
+  assert.equal(getAircraftType('f-35').cost, 12 * BASE_SECTOR_INCOME_PER_SEC);
+  assert.equal(getNavalUnitType('carrier').cost, 15 * BASE_SECTOR_INCOME_PER_SEC);
+
+  assert.equal(computeUnitCost('infantrySquad', 2), 100);
+  assert.equal(sanitizeMatchDurationSec(300), 300);
+  assert.equal(sanitizeMatchDurationSec(600), 600);
+  assert.equal(sanitizeMatchDurationSec(900), 900);
+  assert.equal(sanitizeMatchDurationSec(999), 300);
+});
+
+test('10-second sector TTK by 1 Infantry Squad and score penalty clamped at 0', () => {
+  const inf = getGroundUnitType('infantry-squad');
+  const effDmg = calculateEffectiveDamage(inf.damage, COMBAT_CONFIG.subSector.baseArmor, inf.armorPiercing);
+  const dps = effDmg / inf.fireRateSec;
+  const ttk = COMBAT_CONFIG.subSector.baseHp / dps;
+  assert.equal(ttk, 10);
+
+  const engine = new GameEngine(makeTestConfig(881122));
+  engine.startMatch();
+  const sub = engine.getAllSubSectors().find((s) => !s.building)!;
+  for (let i = 0; i < sub.data.borderLines.length; i++) {
+    engine.attemptPlaceBorderLine('player-1', sub.data.id, i, sub.data.borderLines[i].centroid, 98);
+  }
+  const p = engine.getSnapshot().factions.find((f) => f.id === 'player-1')!;
+  const beforeLoss = p.score;
+  engine.damageSubSector(sub.data.id, 'bot-1', 500, 1.0, 'TEST');
+  assert.equal(sub.ownerId, null);
+  const afterLoss = engine.getSnapshot().factions.find((f) => f.id === 'player-1')!.score;
+  assert.equal(afterLoss, Math.max(0, beforeLoss - GAME_CONFIG.scoring.subSectorCaptureBonus));
+  assert.ok(afterLoss >= 0);
+
+  // Verify 10-dot HP ratio scaling
+  assert.equal(GroundUnitController.getVisibleDotCount({ hp: 100, maxHp: 100, dotCount: 10 }), 10);
+  assert.equal(GroundUnitController.getVisibleDotCount({ hp: 55, maxHp: 100, dotCount: 10 }), 6);
+  assert.equal(GroundUnitController.getVisibleDotCount({ hp: 1, maxHp: 100, dotCount: 10 }), 1);
+  assert.equal(GroundUnitController.getVisibleDotCount({ hp: 0, maxHp: 100, dotCount: 10 }), 0);
+});
+
+test('AA Turret auto-tracks and damages enemy jets within range', () => {
+  const engine = new GameEngine(makeTestConfig(334455));
+  engine.startMatch();
+  engine.grantRequisitionForTest('player-1', 500);
+  engine.grantRequisitionForTest('bot-1', 500);
+
+  const subs = engine.getAllSubSectors();
+  const pSub = subs[0];
+  const bSub = subs[1];
+  for (let i = 0; i < pSub.data.borderLines.length; i++) {
+    engine.attemptPlaceBorderLine('player-1', pSub.data.id, i, pSub.data.borderLines[i].centroid, 98);
+  }
+  for (let i = 0; i < bSub.data.borderLines.length; i++) {
+    engine.attemptPlaceBorderLine('bot-1', bSub.data.id, i, bSub.data.borderLines[i].centroid, 98);
+  }
+
+  const aaPt = pSub.building ? { x: pSub.building.x + 36, y: pSub.building.y } : pSub.data.centroid;
+  assert.equal(engine.buildStructureAt('player-1', 'aa-turret', aaPt), true);
+
+  const apPt = bSub.building ? { x: bSub.building.x + 36, y: bSub.building.y } : bSub.data.centroid;
+  assert.equal(engine.buildAirportAt('bot-1', apPt), true);
+  assert.equal(engine.deployAircraft('f-15', 'bot-1'), true);
+
+  const jet = engine.getAirUnits()[0];
+  assert.ok(jet);
+  // Force jet airborne inside AA range
+  jet.state = 'MISSION';
+  jet.x = aaPt.x + 80;
+  jet.y = aaPt.y;
+  const startHp = jet.hp;
+
+  engine.stepSimulationForTest(1.2);
+  assert.ok(jet.hp < startHp || jet.state === 'CRASHING', 'AA turret must damage enemy jet in range');
+  assert.ok(engine.getAaTracers().length >= 0);
+});
+
+test('Barracks trains 10-dot infantry and Naval Yard requires coastline & launches fleet', () => {
+  const engine = new GameEngine(makeTestConfig(667788));
+  engine.startMatch();
+  engine.grantRequisitionForTest('player-1', 600);
+
+  const subs = engine.getAllSubSectors();
+  const coastalSubs = subs.filter((s) => s.data.isCoastal);
+  const coastalSub = coastalSubs[0];
+  const coastalSub2 = coastalSubs[1] ?? coastalSub;
+  const inlandSub = subs.find((s) => !s.data.isCoastal);
+  assert.ok(coastalSub, 'World must generate coastal sub-sectors');
+
+  // Capture coastal sub-sector 1 for Barracks
+  for (let i = 0; i < coastalSub.data.borderLines.length; i++) {
+    engine.attemptPlaceBorderLine('player-1', coastalSub.data.id, i, coastalSub.data.borderLines[i].centroid, 96);
+  }
+  const siteC = coastalSub.building
+    ? { x: coastalSub.building.x + 34, y: coastalSub.building.y }
+    : coastalSub.data.centroid;
+  assert.equal(engine.buildStructureAt('player-1', 'barracks', siteC), true);
+  assert.equal(engine.produceGroundUnit('infantry-squad', 'player-1'), true);
+  assert.equal(engine.getGroundUnits().length, 1);
+
+  // Capture coastal sub-sector 2 for Naval Yard
+  if (coastalSub2.data.id !== coastalSub.data.id) {
+    for (let i = 0; i < coastalSub2.data.borderLines.length; i++) {
+      engine.attemptPlaceBorderLine('player-1', coastalSub2.data.id, i, coastalSub2.data.borderLines[i].centroid, 96);
+    }
+  }
+  const yardPt = coastalSub2.building
+    ? { x: coastalSub2.building.x + 34, y: coastalSub2.building.y }
+    : coastalSub2.data.centroid;
+  assert.equal(engine.buildStructureAt('player-1', 'naval-yard', yardPt), true);
+  assert.equal(engine.produceNavalUnit('transporter', 'player-1'), true);
+  assert.equal(engine.produceNavalUnit('carrier', 'player-1'), true);
+  assert.equal(engine.getNavalUnits().length, 2);
+
+  if (inlandSub) {
+    for (let i = 0; i < inlandSub.data.borderLines.length; i++) {
+      engine.attemptPlaceBorderLine('player-1', inlandSub.data.id, i, inlandSub.data.borderLines[i].centroid, 96);
+    }
+    assert.equal(
+      engine.buildStructureAt('player-1', 'naval-yard', inlandSub.data.centroid),
+      false,
+      'Inland sub-sector must reject Naval Yard placement',
+    );
+  }
+});
+
+test('MP CommandRegistry, SectorRoomEngine combined-arms, fresh seed on launch, and configurable timer', async () => {
+  const registry = new CommandRegistry();
+  assert.ok(
+    registry.validatePacket({
+      id: 'b1',
+      roomCode: 'TEST',
+      senderSlot: 'slot-1',
+      type: 'BUILD_STRUCTURE',
+      payload: { structureType: 'barracks', x: 100, y: 100 },
+      timestamp: Date.now(),
+    }),
+  );
+  assert.ok(
+    registry.validatePacket({
+      id: 'u1',
+      roomCode: 'TEST',
+      senderSlot: 'slot-1',
+      type: 'PRODUCE_UNIT',
+      payload: { unitDomain: 'ground', unitId: 'infantry-squad' },
+      timestamp: Date.now(),
+    }),
+  );
+  assert.ok(
+    registry.validatePacket({
+      id: 'c1',
+      roomCode: 'TEST',
+      senderSlot: 'slot-1',
+      type: 'COMMAND_UNIT',
+      payload: { unitKind: 'ground', unitId: 'sq-1', targetX: 200, targetY: 200 },
+      timestamp: Date.now(),
+    }),
+  );
+
+  // RoomManagerService fresh seed & custom 600s matchDurationSec
+  const manager = new RoomManagerService(new InMemoryRoomRepository(), {
+    enableAuthoritativeSimulation: false,
+  });
+  const created = await manager.dispatchAction({
+    action: 'CREATE_ROOM',
+    clientId: 'h1',
+    hostName: 'HOST',
+    mode: 'tactical',
+    mapId: 'balanced-theatre',
+    worldSeed: 111222,
+    matchDurationSec: 600,
+  });
+  assert.equal(created.status, 200);
+  const code = created.body.code!;
+  assert.equal(created.body.room?.matchDurationSec, 600);
+
+  await manager.dispatchAction({
+    action: 'UPDATE_SLOT',
+    code,
+    clientId: 'h1',
+    slot: 'slot-1',
+    targetSlot: 'slot-2',
+    slotType: 'ai',
+  });
+  const launched = await manager.dispatchAction({
+    action: 'LAUNCH_MATCH',
+    code,
+    clientId: 'h1',
+    slot: 'slot-1',
+    worldSeed: 111222, // stale seed must be ignored
+  });
+  assert.equal(launched.status, 200);
+  assert.notEqual(launched.body.room?.worldSeed, 111222, 'MP LAUNCH_MATCH must roll a fresh seed');
+  assert.equal(launched.body.delta?.matchDurationSec, 600);
+  assert.equal(launched.body.delta?.remainingSec, 600);
+
+  // Exercise BUILD_STRUCTURE + PRODUCE_UNIT + COMMAND_UNIT inside SectorRoomEngine
+  const engine = manager.getOrCreateRoomEngine(code);
+  const delta0 = engine.buildStateDelta();
+  const world = generateWorld('balanced-theatre', 'tactical', launched.body.room!.worldSeed);
+  const firstSub = world.chunks[0].subSectors.find((s) => !s.building)!;
+  for (let i = 0; i < firstSub.borderLines.length; i++) {
+    engine.applyCommand({
+      id: `cap-${i}`,
+      roomCode: code,
+      senderSlot: 'slot-1',
+      type: 'PLACE_LINE',
+      payload: { subSectorId: firstSub.id, segmentId: i, accuracyTier: 'PERFECT', accuracyPct: 98 },
+      timestamp: Date.now(),
+    });
+  }
+  // Tick for Requisition income
+  for (let i = 0; i < 40; i++) engine.stepTick(0.25);
+
+  const buildRes = engine.applyCommand({
+    id: 'build-bar',
+    roomCode: code,
+    senderSlot: 'slot-1',
+    type: 'BUILD_STRUCTURE',
+    payload: { structureType: 'barracks', x: firstSub.centroid.x, y: firstSub.centroid.y },
+    timestamp: Date.now(),
+  });
+  assert.equal(buildRes.accepted, true, buildRes.error);
+
+  const trainRes = engine.applyCommand({
+    id: 'train-inf',
+    roomCode: code,
+    senderSlot: 'slot-1',
+    type: 'PRODUCE_UNIT',
+    payload: { unitDomain: 'ground', unitId: 'infantry-squad' },
+    timestamp: Date.now(),
+  });
+  assert.equal(trainRes.accepted, true, trainRes.error);
+
+  const delta1 = engine.buildStateDelta();
+  assert.ok((delta1.structures?.length ?? 0) >= 1);
+  assert.equal(delta1.groundUnits?.length, 1);
+  assert.ok(delta0.tick <= delta1.tick);
+
+  const sqId = delta1.groundUnits![0].id;
+  const cmdRes = engine.applyCommand({
+    id: 'cmd-sq',
+    roomCode: code,
+    senderSlot: 'slot-1',
+    type: 'COMMAND_UNIT',
+    payload: { unitKind: 'ground', unitId: sqId, targetX: firstSub.centroid.x + 25, targetY: firstSub.centroid.y },
+    timestamp: Date.now(),
+  });
+  assert.equal(cmdRes.accepted, true, cmdRes.error);
+});
+
 

@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useEffect, useSyncExternalStore } from 'react';
 import { Home, Play, Trophy } from 'lucide-react';
 import { GAME_CONFIG } from '@/src/config/gameConfig';
+import { networkClient } from '@/src/engine/NetworkClient';
 import { sessionStore } from '@/src/store/sessionStore';
 import { TacticalFrame } from './TacticalFrame';
 
@@ -13,12 +14,18 @@ export function DebriefClient() {
     sessionStore.getSnapshot,
     sessionStore.getServerSnapshot,
   );
+  const net = useSyncExternalStore(
+    networkClient.subscribe,
+    networkClient.getSnapshot,
+    networkClient.getServerSnapshot,
+  );
 
   useEffect(() => {
     document.body.dataset.state = 'gameover';
   }, []);
 
   const summary = session.lastSummary;
+  const cameFromMp = Boolean(net.activeRoom);
 
   if (!summary) {
     return (
@@ -42,6 +49,7 @@ export function DebriefClient() {
             </Link>
             <Link
               href="/"
+              onClick={() => void networkClient.leaveRoom()}
               className="sd-chamfer-sm flex items-center gap-2 border px-5 py-2.5 text-sm font-semibold"
               style={{
                 backgroundColor: 'var(--sd-surface-alt)',
@@ -75,7 +83,7 @@ export function DebriefClient() {
             className="sd-mono flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-semibold uppercase"
             style={{ color: 'var(--sd-text-muted)' }}
           >
-            <span>Mission Debrief</span>
+            <span>{cameFromMp ? 'Multiplayer Debrief' : 'Mission Debrief'}</span>
             <span aria-hidden="true">·</span>
             <span>{summary.mapName}</span>
             <span aria-hidden="true">·</span>
@@ -191,25 +199,28 @@ export function DebriefClient() {
         </TacticalFrame>
 
         <div className="flex flex-wrap gap-3">
-          <Link
-            href="/play?autostart=1"
-            data-start="true"
-            className="sd-chamfer-sm sd-display flex min-h-[48px] flex-1 items-center justify-center gap-2 px-6 py-3 text-xl font-bold transition-transform hover:opacity-95 sm:flex-initial active:scale-[0.98]"
-            style={{
-              backgroundColor: 'var(--sd-accent)',
-              color: 'var(--sd-accent-text)',
-            }}
-          >
-            <Play className="h-4 w-4 fill-current" />
-            Deploy Again
-          </Link>
+          {!cameFromMp && (
+            <Link
+              href="/play?autostart=1"
+              data-start="true"
+              className="sd-chamfer-sm sd-display flex min-h-[48px] flex-1 items-center justify-center gap-2 px-6 py-3 text-xl font-bold transition-transform hover:opacity-95 sm:flex-initial active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--sd-accent)',
+                color: 'var(--sd-accent-text)',
+              }}
+            >
+              <Play className="h-4 w-4 fill-current" />
+              Deploy Again
+            </Link>
+          )}
           <Link
             href="/"
+            onClick={() => void networkClient.leaveRoom()}
             className="sd-chamfer-sm flex min-h-[48px] flex-1 items-center justify-center gap-2 border px-6 py-3 text-sm font-semibold transition-colors hover:opacity-90 sm:flex-initial"
             style={{
-              backgroundColor: 'var(--sd-surface)',
-              borderColor: 'var(--sd-border-strong)',
-              color: 'var(--sd-text)',
+              backgroundColor: cameFromMp ? 'var(--sd-accent)' : 'var(--sd-surface)',
+              borderColor: cameFromMp ? 'var(--sd-accent)' : 'var(--sd-border-strong)',
+              color: cameFromMp ? 'var(--sd-accent-text)' : 'var(--sd-text)',
             }}
           >
             <Home className="h-4 w-4" />

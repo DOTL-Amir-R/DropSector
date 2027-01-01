@@ -535,6 +535,9 @@ function generateChunk(
         bounds,
         borderLines,
         building: null,
+        isCoastal: false,
+        coastPoint: null,
+        waterSpawnPoint: null,
       });
     }
 
@@ -699,6 +702,76 @@ export function generateWorld(
       totalSubSectors += chunk.subSectors.length;
       totalBuildings += chunk.subSectors.filter((s) => s.building !== null).length;
       idx += 1;
+    }
+  }
+
+  // Annotate coastal sub-sectors with representative coast & open-water spawn points
+  const allLandmasses: LandmassData[] = chunks.flatMap((c) => c.landmasses);
+  const margin = 24;
+  const maxX = WORLD_CONFIG.worldWidth - margin;
+  const maxY = WORLD_CONFIG.worldHeight - margin;
+  const inAnyLand = (pt: Point): boolean => {
+    for (const lm of allLandmasses) {
+      if (
+        pt.x < lm.bounds.minX ||
+        pt.x > lm.bounds.maxX ||
+        pt.y < lm.bounds.minY ||
+        pt.y > lm.bounds.maxY
+      ) {
+        continue;
+      }
+      if (pointInPolygon(pt, lm.outline)) return true;
+    }
+    return false;
+  };
+
+  for (const ch of chunks) {
+    const lmMap = new Map(ch.landmasses.map((l) => [l.id, l]));
+    for (const sub of ch.subSectors) {
+      const lm = lmMap.get(sub.landmassId);
+      if (!lm) continue;
+      let bestCoast: Point | null = null;
+      let bestWater: Point | null = null;
+      let bestDistFromCentroid = -1;
+
+      const poly = sub.polygon;
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % poly.length];
+        const mid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
+        if (!isVertexOnOutline(mid, lm.outline)) continue;
+
+        const outX = mid.x - sub.centroid.x;
+        const outY = mid.y - sub.centroid.y;
+        const len = Math.hypot(outX, outY) || 1;
+        const nx = outX / len;
+        const ny = outY / len;
+
+        // Probe outward along normal until clear of all landmasses
+        let candidateWater: Point | null = null;
+        for (let step = 18; step <= 110; step += 10) {
+          const px = Math.max(margin, Math.min(maxX, mid.x + nx * step));
+          const py = Math.max(margin, Math.min(maxY, mid.y + ny * step));
+          if (!inAnyLand({ x: px, y: py })) {
+            candidateWater = { x: Math.round(px * 10) / 10, y: Math.round(py * 10) / 10 };
+            break;
+          }
+        }
+        if (candidateWater) {
+          const dist = Math.hypot(mid.x - sub.centroid.x, mid.y - sub.centroid.y);
+          if (dist > bestDistFromCentroid) {
+            bestDistFromCentroid = dist;
+            bestCoast = { x: Math.round(mid.x * 10) / 10, y: Math.round(mid.y * 10) / 10 };
+            bestWater = candidateWater;
+          }
+        }
+      }
+
+      if (bestCoast && bestWater) {
+        sub.isCoastal = true;
+        sub.coastPoint = bestCoast;
+        sub.waterSpawnPoint = bestWater;
+      }
     }
   }
 

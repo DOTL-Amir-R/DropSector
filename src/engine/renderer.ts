@@ -16,7 +16,12 @@ import type { CameraController } from './camera';
 import { boundsIntersect } from './geometry';
 import { ProjectileSystem, type ArtilleryShell } from './projectileSystem';
 import { resolveEntityRenderer, type IEntityRenderer } from './renderers';
+import { getNavalUnitType } from '@/src/config/navalUnits';
+import { getGroundUnitType } from '@/src/config/units';
+import { getStructureMeta, type BuildableStructureId } from '@/src/config/buildings';
+import { GroundUnitController } from './groundUnitController';
 import type {
+  AaTracer,
   AirportInstance,
   AirProjectile,
   AirUnit,
@@ -27,8 +32,12 @@ import type {
   DragState,
   FactionState,
   FloatingPopup,
+  GroundUnit,
+  NavalUnit,
   Particle,
   Point,
+  SelectedUnitRef,
+  StructureInstance,
   SubSectorRuntimeState,
   WorldData,
 } from './types';
@@ -64,6 +73,12 @@ export interface RenderWorldParams {
   activeHumanId: string;
   activeHumanColorHex: string;
   graphics?: GraphicsPreferences;
+  groundUnits?: GroundUnit[];
+  navalUnits?: NavalUnit[];
+  aaTracers?: AaTracer[];
+  selectedUnit?: SelectedUnitRef | null;
+  activeBuildStructure?: BuildableStructureId | null;
+  buildStructureValid?: boolean;
 }
 
 function tracePath(ctx: CanvasRenderingContext2D, pts: Point[], close = false) {
@@ -164,6 +179,12 @@ class TacticalRenderer {
       activeHumanId,
       activeHumanColorHex,
       graphics,
+      groundUnits = [],
+      navalUnits = [],
+      aaTracers = [],
+      selectedUnit = null,
+      activeBuildStructure = null,
+      buildStructureValid = false,
     } = params;
 
     const gfxPrefs = graphics ?? DEFAULT_GRAPHICS_PREFERENCES;
@@ -193,6 +214,7 @@ class TacticalRenderer {
     // 4. Chunk boundaries, labels, landmasses & Voronoi sub-sectors (frustum culled)
     const hoveredBuilding: { building: BuildingInstance; sub: SubSectorRuntimeState }[] = [];
     const airportsToDraw: AirportInstance[] = [];
+    const structuresToDraw: StructureInstance[] = [];
     const buildingsToDraw: { building: BuildingInstance; sub: SubSectorRuntimeState }[] = [];
 
     for (const chunk of chunks) {
@@ -309,9 +331,12 @@ class TacticalRenderer {
         ctx.stroke();
       }
 
-      // Collect airports for strict top-layer drawing
+      // Collect airports & combined-arms structures for strict top-layer drawing
       for (const ap of chunk.airports) {
         airportsToDraw.push(ap);
+      }
+      for (const st of chunk.structures) {
+        structuresToDraw.push(st);
       }
     }
 
@@ -383,6 +408,22 @@ class TacticalRenderer {
       });
     }
 
+    // 6b. Combined-arms player structures (Barracks, Naval Yard, AA Turret)
+    for (const st of structuresToDraw) {
+      const owner = factionMap.get(st.ownerId);
+      const hovered =
+        pointerWorld !== null && Math.hypot(pointerWorld.x - st.x, pointerWorld.y - st.y) <= 28;
+      this.drawStructure(
+        ctx,
+        st,
+        owner?.colorHex ?? theme.canvas.coastline,
+        theme,
+        timeSec,
+        camera.zoom,
+        hovered,
+      );
+    }
+
     // 7. Bot tactical cursors & trails
     for (const bot of bots) {
       const fac = factionMap.get(bot.factionId);
@@ -390,7 +431,34 @@ class TacticalRenderer {
       this.drawBotCursor(ctx, bot, fac.colorHex, fac.callsign, theme, timeSec, camera.zoom);
     }
 
-    // 8. Air units, ballistic artillery shells & air projectiles
+    // 7b. Naval fleet (water layer beneath jets, above ocean)
+    for (const ship of navalUnits) {
+      const isSelected = selectedUnit?.kind === 'naval' && selectedUnit.id === ship.id;
+      this.drawNavalUnit(ctx, ship, theme, timeSec, camera.zoom, isSelected);
+    }
+
+    // 7c. 10-dot Infantry Squads (land layer)
+    for (const sq of groundUnits) {
+      if (sq.state === 'EMBARKED') continue;
+      const isSelected = selectedUnit?.kind === 'ground' && selectedUnit.id === sq.id;
+      this.drawInfantrySquad(ctx, sq, theme, timeSec, camera.zoom, isSelected);
+    }
+
+    // 8. Air units, ballistic artillery shells, AA tracers & air projectiles
+    for (const tr of aaTracers) {
+      const alpha = Math.max(0, 1 - tr.ageSec / Math.max(0.01, tr.durationSec));
+      ctx.save();
+      ctx.strokeStyle = rgba(tr.colorHex, alpha * 0.9);
+      ctx.lineWidth = Math.max(1.8, 2.4 / Math.max(0.55, Math.min(1.2, camera.zoom)));
+      ctx.beginPath();
+      ctx.moveTo(tr.x1, tr.y1);
+      ctx.lineTo(tr.x2, tr.y2);
+      ctx.stroke();
+      ctx.strokeStyle = rgba('#FFFFFF', alpha * 0.85);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+    }
     for (const proj of projectiles) {
       this.drawProjectile(ctx, proj);
     }
@@ -434,12 +502,23 @@ class TacticalRenderer {
         this.drawTargetingReticle(ctx, pointerWorld, theme.ui.danger, timeSec, camera.zoom, 'ARTILLERY');
       } else if (repairArmed) {
         this.drawTargetingReticle(ctx, pointerWorld, theme.ui.success, timeSec, camera.zoom, 'REPAIR');
-      } else if (airportPlacementArmed) {
+      } else if (airportPlacementArmed || activeBuildStructure === 'airport') {
         this.drawAirportGhost(
           ctx,
           pointerWorld,
-          airportPlacementValid ? activeHumanColorHex : theme.ui.danger,
-          airportPlacementValid,
+          (airportPlacementArmed ? airportPlacementValid : buildStructureValid)
+            ? activeHumanColorHex
+            : theme.ui.danger,
+          airportPlacementArmed ? airportPlacementValid : buildStructureValid,
+          camera.zoom,
+        );
+      } else if (activeBuildStructure) {
+        this.drawStructureGhost(
+          ctx,
+          pointerWorld,
+          activeBuildStructure,
+          buildStructureValid ? activeHumanColorHex : theme.ui.danger,
+          buildStructureValid,
           camera.zoom,
         );
       } else if (aimingAircraftId) {
@@ -1110,6 +1189,390 @@ class TacticalRenderer {
     ctx.font = `500 ${Math.round(9.5 * inv)}px "JetBrains Mono", monospace`;
     ctx.fillText(line2, tx, ty - boxH + 25 * inv);
     ctx.restore();
+  }
+
+  private drawStructure(
+    ctx: CanvasRenderingContext2D,
+    st: StructureInstance,
+    ownerColorHex: string,
+    theme: IThemeConfig,
+    timeSec: number,
+    zoom: number,
+    hovered: boolean,
+  ) {
+    const inv = 1 / Math.max(0.55, Math.min(1.25, zoom));
+    ctx.save();
+    ctx.translate(st.x, st.y);
+
+    // Subtle AA engagement range ring when hovered
+    if (st.type === 'aa-turret' && hovered) {
+      ctx.strokeStyle = rgba(ownerColorHex, 0.35);
+      ctx.fillStyle = rgba(ownerColorHex, 0.05);
+      ctx.lineWidth = Math.max(1.2, 1.4 * inv);
+      ctx.setLineDash([6 * inv, 6 * inv]);
+      ctx.beginPath();
+      ctx.arc(0, 0, COMBAT_CONFIG.aaTurret.rangePx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    if (st.pulseTimer > 0) {
+      ctx.strokeStyle = rgba(ownerColorHex, st.pulseTimer * 0.6);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 14 + (1 - st.pulseTimer) * 18, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Pad backing
+    ctx.fillStyle = theme.canvas.popupBackdrop;
+    ctx.strokeStyle = st.damageFlashTimer > 0.1 ? theme.ui.danger : ownerColorHex;
+    ctx.lineWidth = 2;
+
+    if (st.type === 'barracks') {
+      ctx.fillRect(-13, -10, 26, 20);
+      ctx.strokeRect(-13, -10, 26, 20);
+      // Roof bars + chevron
+      ctx.fillStyle = rgba(ownerColorHex, 0.35);
+      ctx.fillRect(-10, -7, 20, 6);
+      ctx.fillRect(-10, 1, 20, 6);
+      ctx.fillStyle = ownerColorHex;
+      ctx.beginPath();
+      ctx.arc(-5, 0, 2, 0, Math.PI * 2);
+      ctx.arc(0, 0, 2, 0, Math.PI * 2);
+      ctx.arc(5, 0, 2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (st.type === 'naval-yard') {
+      ctx.fillRect(-15, -11, 30, 22);
+      ctx.strokeRect(-15, -11, 30, 22);
+      // Pier slip lines
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-9, -6);
+      ctx.lineTo(9, -6);
+      ctx.moveTo(-9, 6);
+      ctx.lineTo(9, 6);
+      ctx.stroke();
+      ctx.fillStyle = '#38BDF8';
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // AA Turret octagon + rotating twin barrels
+      ctx.beginPath();
+      ctx.arc(0, 0, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.rotate(st.turretAngle || timeSec * 0.6);
+      ctx.strokeStyle = ownerColorHex;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(0, -3);
+      ctx.lineTo(14, -3);
+      ctx.moveTo(0, 3);
+      ctx.lineTo(14, 3);
+      ctx.stroke();
+      ctx.fillStyle = '#F43F5E';
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+
+    // Micro tag & HP bar if damaged
+    const tag = st.type === 'barracks' ? 'BAR' : st.type === 'naval-yard' ? 'NAV' : 'AA';
+    ctx.font = `700 ${Math.round(8.5 * Math.min(1.15, inv))}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = theme.canvas.popupText;
+    ctx.fillText(tag, st.x, st.y + 20);
+    if (st.hp < st.maxHp - 0.5) {
+      drawMicroBar(
+        ctx,
+        st.x,
+        st.y - 18,
+        24,
+        4,
+        st.hp / Math.max(1, st.maxHp),
+        st.hp / st.maxHp > 0.5 ? theme.ui.success : theme.ui.danger,
+        theme.ui.borderStrong,
+        theme.canvas.popupBackdrop,
+      );
+    }
+  }
+
+  private drawStructureGhost(
+    ctx: CanvasRenderingContext2D,
+    pt: Point,
+    type: BuildableStructureId,
+    colorHex: string,
+    valid: boolean,
+    zoom: number,
+  ) {
+    const meta = getStructureMeta(type);
+    ctx.save();
+    ctx.translate(pt.x, pt.y);
+    if (type === 'aa-turret') {
+      ctx.strokeStyle = rgba(colorHex, 0.35);
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.arc(0, 0, COMBAT_CONFIG.aaTurret.rangePx, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.strokeStyle = colorHex;
+    ctx.fillStyle = rgba(colorHex, valid ? 0.16 : 0.1);
+    ctx.lineWidth = Math.max(1.6, 2 / Math.max(0.65, zoom));
+    ctx.setLineDash([4, 3]);
+    ctx.fillRect(-16, -12, 32, 24);
+    ctx.strokeRect(-16, -12, 32, 24);
+    ctx.setLineDash([]);
+    ctx.font = '700 9px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = colorHex;
+    const hint = valid
+      ? `BUILD ${meta.name.toUpperCase()}`
+      : meta.requiresCoastline
+        ? 'NEEDS COASTLINE'
+        : 'INVALID SITE';
+    ctx.fillText(hint, 0, -20);
+    ctx.restore();
+  }
+
+  private drawInfantrySquad(
+    ctx: CanvasRenderingContext2D,
+    sq: GroundUnit,
+    theme: IThemeConfig,
+    timeSec: number,
+    zoom: number,
+    isSelected: boolean,
+  ) {
+    const spec = getGroundUnitType(sq.unitId);
+    const visibleDots = GroundUnitController.getVisibleDotCount(sq);
+    const radius = spec.formationRadiusPx;
+    const active = sq.state === 'MOVING' || sq.state === 'ATTACKING' || sq.state === 'BOARDING';
+
+    ctx.save();
+    ctx.translate(sq.x, sq.y);
+
+    if (isSelected) {
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = Math.max(1.5, 1.8 / Math.max(0.65, Math.min(1.2, zoom)));
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.arc(0, 0, radius + 6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Subtle dark disc shadow behind the 10-dot formation for crisp map readability
+    ctx.fillStyle = rgba('#000000', 0.28);
+    ctx.beginPath();
+    ctx.arc(0, 0, radius + 1.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Deterministic organic 10-dot tight formation (dots drop off as HP falls)
+    const dotSize = Math.max(2.3, 2.7 / Math.max(0.75, Math.min(1.2, zoom)));
+    const seedPhase = sq.id.charCodeAt(sq.id.length - 1) * 0.7;
+    for (let i = 0; i < visibleDots; i++) {
+      const ringAngle = i === 0 ? 0 : ((i - 1) / 9) * Math.PI * 2 + seedPhase;
+      const ringDist = i === 0 ? 0 : i % 2 === 0 ? radius * 0.55 : radius * 0.92;
+      const jitterX = active ? Math.sin(timeSec * 8 + i * 2.1 + seedPhase) * 1.4 : 0;
+      const jitterY = active ? Math.cos(timeSec * 7 + i * 1.7 + seedPhase) * 1.4 : 0;
+      const dx = Math.cos(ringAngle) * ringDist + jitterX;
+      const dy = Math.sin(ringAngle) * ringDist + jitterY;
+
+      ctx.fillStyle = sq.damageFlashTimer > 0.2 ? '#FFFFFF' : sq.colorHex;
+      ctx.beginPath();
+      ctx.arc(dx, dy, dotSize, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = theme.canvas.popupBackdrop;
+      ctx.lineWidth = 0.9;
+      ctx.stroke();
+    }
+
+    if (isSelected || sq.hp < sq.maxHp - 0.5) {
+      drawMicroBar(
+        ctx,
+        0,
+        -radius - 7,
+        24,
+        4,
+        sq.hp / Math.max(1, sq.maxHp),
+        sq.hp / sq.maxHp > 0.45 ? theme.ui.success : theme.ui.danger,
+        theme.ui.borderStrong,
+        theme.canvas.popupBackdrop,
+      );
+    }
+
+    ctx.restore();
+  }
+
+  private drawNavalUnit(
+    ctx: CanvasRenderingContext2D,
+    ship: NavalUnit,
+    theme: IThemeConfig,
+    timeSec: number,
+    zoom: number,
+    isSelected: boolean,
+  ) {
+    const spec = getNavalUnitType(ship.unitId);
+    const len = spec.hullLengthPx;
+    const wid = spec.hullWidthPx;
+    const hl = len / 2;
+    const hw = wid / 2;
+
+    ctx.save();
+    ctx.translate(ship.x, ship.y);
+
+    // Subtle waypoints path line when selected
+    if (isSelected && ship.waypoints.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = rgba(ship.colorHex, 0.55);
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 5]);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      for (const wp of ship.waypoints) {
+        ctx.lineTo(wp.x - ship.x, wp.y - ship.y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    if (isSelected) {
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = Math.max(1.6, 1.8 / Math.max(0.65, Math.min(1.2, zoom)));
+      ctx.beginPath();
+      ctx.arc(0, 0, hl + 9, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    if (ship.pulseTimer > 0) {
+      ctx.strokeStyle = rgba(ship.colorHex, ship.pulseTimer * 0.55);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, hl + 4 + (1 - ship.pulseTimer) * 14, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.rotate(ship.angle);
+
+    // Faint sea wake while moving
+    if (ship.waypoints.length > 0) {
+      const wake = 10 + Math.sin(timeSec * 8) * 2;
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-hl, -hw * 0.6);
+      ctx.lineTo(-hl - wake, -hw * 1.15);
+      ctx.moveTo(-hl, hw * 0.6);
+      ctx.lineTo(-hl - wake, hw * 1.15);
+      ctx.stroke();
+    }
+
+    // Hull shadow + body
+    ctx.fillStyle = ship.damageFlashTimer > 0.15 ? '#FFFFFF' : '#1E293B';
+    ctx.strokeStyle = ship.colorHex;
+    ctx.lineWidth = 2;
+
+    if (ship.unitId === 'carrier') {
+      ctx.beginPath();
+      ctx.roundRect(-hl, -hw, len, wid, 3);
+      ctx.fill();
+      ctx.stroke();
+      // Flight deck centerline & angled landing markings
+      ctx.strokeStyle = '#FACC15';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(-hl + 4, 2);
+      ctx.lineTo(hl - 4, -2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // Island superstructure
+      ctx.fillStyle = ship.colorHex;
+      ctx.fillRect(-4, -hw + 1, 10, 5);
+    } else if (ship.unitId === 'transporter') {
+      ctx.beginPath();
+      ctx.moveTo(hl, -hw * 0.65);
+      ctx.lineTo(hl, hw * 0.65);
+      ctx.lineTo(-hl, hw);
+      ctx.lineTo(-hl, -hw);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Embarked squad pip indicators
+      for (let k = 0; k < 2; k++) {
+        ctx.fillStyle = k < ship.embarkedSquadIds.length ? '#22C55E' : 'rgba(255,255,255,0.2)';
+        ctx.fillRect(-7 + k * 8, -4, 6, 8);
+      }
+    } else if (ship.unitId === 'aa-frigate') {
+      ctx.beginPath();
+      ctx.moveTo(hl, 0);
+      ctx.lineTo(hl * 0.3, hw);
+      ctx.lineTo(-hl, hw * 0.85);
+      ctx.lineTo(-hl, -hw * 0.85);
+      ctx.lineTo(hl * 0.3, -hw);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Rotating AA radar bar
+      ctx.fillStyle = '#38BDF8';
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.save();
+      ctx.rotate(timeSec * 2.8);
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-5, 0);
+      ctx.lineTo(5, 0);
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      // Warship / Destroyer
+      ctx.beginPath();
+      ctx.moveTo(hl, 0);
+      ctx.lineTo(hl * 0.35, hw);
+      ctx.lineTo(-hl, hw * 0.85);
+      ctx.lineTo(-hl, -hw * 0.85);
+      ctx.lineTo(hl * 0.35, -hw);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Twin main gun turrets
+      ctx.fillStyle = '#F97316';
+      ctx.fillRect(4, -3, 6, 6);
+      ctx.fillRect(-10, -3, 6, 6);
+    }
+
+    ctx.restore();
+
+    // Compact ship code & HP bar
+    const inv = 1 / Math.max(0.65, Math.min(1.2, zoom));
+    ctx.font = `700 ${Math.round(8.5 * inv)}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = ship.colorHex;
+    ctx.fillText(spec.shortCode, ship.x, ship.y + hw + 13);
+    if (isSelected || ship.hp < ship.maxHp - 0.5) {
+      drawMicroBar(
+        ctx,
+        ship.x,
+        ship.y - hw - 10,
+        28,
+        4,
+        ship.hp / Math.max(1, ship.maxHp),
+        ship.hp / ship.maxHp > 0.45 ? theme.ui.success : theme.ui.danger,
+        theme.ui.borderStrong,
+        theme.canvas.popupBackdrop,
+      );
+    }
   }
 }
 

@@ -17,10 +17,13 @@ import { resolveTheme } from '@/src/config/theme';
 import { resolveWorldPreset } from '@/src/config/worldConfig';
 import type { MatchSummary, RosterSlot } from '@/src/engine/types';
 
+import { sanitizeMatchDurationSec, type MatchDurationSec } from '@/src/config/economyConfig';
+
 export interface PlayerSessionConfig {
   mode: GameModeId;
   mapId: string;
   worldSeed: number;
+  matchDurationSec: MatchDurationSec;
   themeId: string;
   graphics: GraphicsPreferences;
   muted: boolean;
@@ -70,6 +73,7 @@ const DEFAULT_CONFIG: PlayerSessionConfig = {
   mode: GAME_CONFIG.defaults.mode,
   mapId: GAME_CONFIG.defaults.mapId,
   worldSeed: GAME_CONFIG.defaults.worldSeed,
+  matchDurationSec: 300,
   themeId: GAME_CONFIG.defaults.themeId,
   graphics: DEFAULT_GRAPHICS_PREFERENCES,
   muted: false,
@@ -155,11 +159,13 @@ function sanitizeConfig(raw: Partial<PlayerSessionConfig> | undefined): PlayerSe
     Number.isFinite(rawSeed) && rawSeed > 0 ? Math.floor(rawSeed) : DEFAULT_CONFIG.worldSeed;
   const graphics = sanitizeGraphicsPreferences(raw?.graphics);
   const roster = sanitizeRoster(raw?.roster);
+  const matchDurationSec = sanitizeMatchDurationSec(raw?.matchDurationSec);
 
   return {
     mode,
     mapId,
     worldSeed,
+    matchDurationSec,
     themeId,
     graphics,
     muted: Boolean(raw?.muted),

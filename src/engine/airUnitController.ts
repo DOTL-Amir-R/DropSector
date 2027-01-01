@@ -5,6 +5,7 @@ import {
   type AircraftTargetPriority,
 } from '@/src/config/aircraft';
 import { COMBAT_CONFIG, getAirportPadWorldPosition } from '@/src/config/combatConfig';
+import { getCarrierPadWorldPosition } from '@/src/config/navalUnits';
 import { GAME_CONFIG } from '@/src/config/gameConfig';
 import { SPRITE_CONFIG } from '@/src/config/graphicsConfig';
 import { applyDamageToTarget } from './combatMath';
@@ -17,6 +18,7 @@ import type {
   AirportInstance,
   BuildingInstance,
   ChunkRuntimeState,
+  NavalUnit,
   Point,
   SubSectorRuntimeState,
 } from './types';
@@ -170,6 +172,53 @@ export class AirUnitController {
     jet.manualTarget = false;
     jet.stateTimerSec = metaDur ?? SPRITE_CONFIG.defaultCrashDurationSec;
     setJetAnim(jet, 'death_crash');
+  }
+
+  /** Allows AA turrets, AA frigates, and warships to damage airborne jets into CRASHING. */
+  damageJet(
+    jetId: string,
+    attackerId: string,
+    rawDamage: number,
+    armorPiercing: number,
+  ): boolean {
+    const targetJet = this.jets.find(
+      (j) => j.id === jetId && j.ownerId !== attackerId && j.state !== 'CRASHING',
+    );
+    if (!targetJet) return false;
+    const outcome = applyDamageToTarget(targetJet.hp, targetJet.armor, rawDamage, armorPiercing);
+    targetJet.hp = outcome.nextHp;
+    targetJet.damageFlashTimer = 1;
+    if (outcome.destroyed) {
+      this.beginCrash(targetJet, 'combat');
+      return true;
+    }
+    return false;
+  }
+
+  countByCarrier(carrierId: string): number {
+    let c = 0;
+    for (const j of this.jets) {
+      if (j.homeCarrierId === carrierId && j.state !== 'CRASHING') c += 1;
+    }
+    return c;
+  }
+
+  private findNearestFriendlyCarrier(
+    jet: AirUnit,
+    ships: NavalUnit[],
+  ): NavalUnit | null {
+    let best: NavalUnit | null = null;
+    let bestDist = Infinity;
+    for (const s of ships) {
+      if (s.ownerId !== jet.ownerId || s.unitId !== 'carrier') continue;
+      if (this.countByCarrier(s.id) >= 4 && jet.homeCarrierId !== s.id) continue;
+      const d = Math.hypot(s.x - jet.x, s.y - jet.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = s;
+      }
+    }
+    return best;
   }
 
   reassignJetsFromAirport(
@@ -382,6 +431,7 @@ export class AirUnitController {
     chunks: ChunkRuntimeState[],
     subSectorMap: Map<string, SubSectorRuntimeState>,
     callbacks: AirCombatCallbacks,
+    ships: NavalUnit[] = [],
   ) {
     for (let i = this.jets.length - 1; i >= 0; i--) {
       const jet = this.jets[i];
@@ -414,7 +464,26 @@ export class AirUnitController {
         homeAirport = jet.homeAirportId ? findAirportById(chunks, jet.homeAirportId) : null;
       }
 
-      const padPos = homeAirport ? getAirportPadWorldPosition(homeAirport, jet.padIndex) : null;
+      // Check friendly Aircraft Carriers as mobile sea airbases (use closer carrier during RTB/refuel!)
+      let activeCarrier: NavalUnit | null = null;
+      if (ships.length > 0) {
+        const nearestCarrier = this.findNearestFriendlyCarrier(jet, ships);
+        if (nearestCarrier) {
+          const apDist = homeAirport ? Math.hypot(homeAirport.x - jet.x, homeAirport.y - jet.y) : Infinity;
+          const cvDist = Math.hypot(nearestCarrier.x - jet.x, nearestCarrier.y - jet.y);
+          if (!homeAirport || jet.homeCarrierId === nearestCarrier.id || cvDist < apDist * 0.85) {
+            activeCarrier = nearestCarrier;
+            jet.homeCarrierId = nearestCarrier.id;
+          }
+        }
+      }
+
+      const hasHomeBase = Boolean(homeAirport || activeCarrier);
+      const padPos = activeCarrier
+        ? getCarrierPadWorldPosition(activeCarrier, jet.padIndex)
+        : homeAirport
+          ? getAirportPadWorldPosition(homeAirport, jet.padIndex)
+          : null;
 
       // 2. LAUNCHING (parked_open spool-up on assigned pad before liftoff)
       if (jet.state === 'LAUNCHING') {
@@ -433,16 +502,16 @@ export class AirUnitController {
         continue;
       }
 
-      // 3. LANDING (parked_open touchdown on assigned pad)
+      // 3. LANDING (parked_open touchdown on assigned pad or carrier deck)
       if (jet.state === 'LANDING') {
         setJetAnim(jet, 'parked_open');
-        if (!homeAirport || !padPos) {
+        if (!hasHomeBase || !padPos) {
           jet.state = 'MISSION';
           setJetAnim(jet, 'fly_cruise');
         } else {
           jet.x = padPos.x;
           jet.y = padPos.y;
-          jet.angle = -Math.PI / 2;
+          jet.angle = activeCarrier ? activeCarrier.angle : -Math.PI / 2;
           jet.stateTimerSec -= dt;
           if (jet.stateTimerSec <= 0) {
             jet.state = 'REFUELING';
@@ -453,18 +522,19 @@ export class AirUnitController {
         }
       }
 
-      // 4. Docked REFUELING + REARMING (parked_open on assigned pad)
+      // 4. Docked REFUELING + REARMING (parked_open on assigned pad or carrier deck)
       if (jet.state === 'REFUELING') {
         setJetAnim(jet, 'parked_open');
-        if (!homeAirport || !padPos) {
+        if (!hasHomeBase || !padPos) {
           jet.state = 'MISSION';
           setJetAnim(jet, 'fly_cruise');
         } else {
           jet.x = padPos.x;
           jet.y = padPos.y;
-          jet.angle = -Math.PI / 2;
-          jet.fuel = Math.min(jet.maxFuel, jet.fuel + spec.refuelRate * dt);
-          jet.ammo = Math.min(jet.maxAmmo, jet.ammo + spec.rearmRate * dt);
+          jet.angle = activeCarrier ? activeCarrier.angle : -Math.PI / 2;
+          const mult = activeCarrier ? 1.15 : 1.0;
+          jet.fuel = Math.min(jet.maxFuel, jet.fuel + spec.refuelRate * mult * dt);
+          jet.ammo = Math.min(jet.maxAmmo, jet.ammo + spec.rearmRate * mult * dt);
           if (jet.trail.length > 0) jet.trail = [{ x: padPos.x, y: padPos.y }];
           if (jet.fuel >= jet.maxFuel - 0.001 && jet.ammo >= jet.maxAmmo - 0.001) {
             jet.fuel = jet.maxFuel;
@@ -474,7 +544,8 @@ export class AirUnitController {
             jet.stateTimerSec = SPRITE_CONFIG.launchDurationSec;
             setJetAnim(jet, 'parked_open');
             jet.fireCooldownSec = 0.2;
-            homeAirport.pulseTimer = Math.max(homeAirport.pulseTimer, 0.7);
+            if (activeCarrier) activeCarrier.pulseTimer = Math.max(activeCarrier.pulseTimer, 0.7);
+            else if (homeAirport) homeAirport.pulseTimer = Math.max(homeAirport.pulseTimer, 0.7);
             callbacks.onJetRelaunched?.(jet);
           }
           continue;
@@ -493,17 +564,17 @@ export class AirUnitController {
         jet.isWinchester = true;
       }
 
-      // Trigger RTB on low fuel OR Winchester (out of ammo) whenever a friendly airport exists
-      if (jet.state === 'MISSION' && (lowFuel || jet.isWinchester) && homeAirport) {
+      // Trigger RTB on low fuel OR Winchester (out of ammo) whenever a friendly airport or carrier exists
+      if (jet.state === 'MISSION' && (lowFuel || jet.isWinchester) && hasHomeBase) {
         jet.state = 'RTB';
         jet.manualTarget = false;
         setJetAnim(jet, 'fly_cruise');
       }
 
-      // 5. Return to base (fly_cruise) toward assigned parking pad
+      // 5. Return to base (fly_cruise) toward assigned parking pad or carrier deck
       if (jet.state === 'RTB') {
         setJetAnim(jet, 'fly_cruise');
-        if (!homeAirport || !padPos) {
+        if (!hasHomeBase || !padPos) {
           jet.state = 'MISSION';
         } else {
           const dx = padPos.x - jet.x;
@@ -512,7 +583,7 @@ export class AirUnitController {
           if (dist <= GAME_CONFIG.airWing.rtbDockDistancePx) {
             jet.x = padPos.x;
             jet.y = padPos.y;
-            jet.angle = -Math.PI / 2;
+            jet.angle = activeCarrier ? activeCarrier.angle : -Math.PI / 2;
             jet.state = 'LANDING';
             jet.stateTimerSec = SPRITE_CONFIG.landingDurationSec;
             setJetAnim(jet, 'parked_open');

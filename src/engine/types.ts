@@ -1,7 +1,10 @@
 import type { AircraftId } from '@/src/config/aircraft';
-import type { BuildingId } from '@/src/config/buildings';
+import type { BuildableStructureId, BuildingId } from '@/src/config/buildings';
+import type { MatchDurationSec } from '@/src/config/economyConfig';
 import type { CombatantType, DifficultyId, GameFeatures, GameModeId, AccuracyTier } from '@/src/config/gameConfig';
+import type { NavalUnitId } from '@/src/config/navalUnits';
 import type { AbilityId } from '@/src/config/tacticalRegistry';
+import type { GroundUnitId } from '@/src/config/units';
 import type { GraphicsPreferences } from '@/src/config/graphicsConfig';
 import type { ChunkArchetype } from '@/src/config/worldConfig';
 
@@ -80,6 +83,101 @@ export interface AirportInstance {
   damageFlashTimer: number;
 }
 
+export interface StructureInstance {
+  id: string;
+  type: Exclude<BuildableStructureId, 'airport'>;
+  chunkIndex: number;
+  subSectorId: string;
+  ownerId: string;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+  armor: number;
+  fireCooldownSec: number;
+  turretAngle: number;
+  pulseTimer: number;
+  damageFlashTimer: number;
+}
+
+export type GroundUnitState = 'IDLE' | 'MOVING' | 'ATTACKING' | 'BOARDING' | 'EMBARKED';
+
+export type GroundTargetRef =
+  | { kind: 'point'; x: number; y: number }
+  | { kind: 'squad'; squadId: string }
+  | { kind: 'structure'; structureId: string }
+  | { kind: 'airport'; airportId: string }
+  | { kind: 'subSector'; subSectorId: string }
+  | { kind: 'ship'; shipId: string };
+
+export interface GroundUnit {
+  id: string;
+  unitId: GroundUnitId;
+  ownerId: string;
+  colorHex: string;
+  homeBarracksId: string;
+  landmassId: string;
+  x: number;
+  y: number;
+  angle: number;
+  hp: number;
+  maxHp: number;
+  armor: number;
+  dotCount: number;
+  state: GroundUnitState;
+  target: GroundTargetRef | null;
+  embarkedShipId: string | null;
+  fireCooldownSec: number;
+  damageFlashTimer: number;
+}
+
+export type NavalUnitState = 'IDLE' | 'MOVING' | 'ENGAGING' | 'UNLOADING';
+
+export type NavalTargetRef =
+  | { kind: 'point'; x: number; y: number }
+  | { kind: 'ship'; shipId: string }
+  | { kind: 'subSector'; subSectorId: string }
+  | { kind: 'beach'; x: number; y: number; subSectorId: string; landmassId: string };
+
+export interface NavalUnit {
+  id: string;
+  unitId: NavalUnitId;
+  ownerId: string;
+  colorHex: string;
+  homeYardId: string;
+  x: number;
+  y: number;
+  angle: number;
+  hp: number;
+  maxHp: number;
+  armor: number;
+  state: NavalUnitState;
+  target: NavalTargetRef | null;
+  waypoints: Point[];
+  embarkedSquadIds: string[];
+  navalFireCooldownSec: number;
+  aaFireCooldownSec: number;
+  damageFlashTimer: number;
+  pulseTimer: number;
+}
+
+export interface AaTracer {
+  id: string;
+  ownerId: string;
+  colorHex: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  ageSec: number;
+  durationSec: number;
+}
+
+export interface SelectedUnitRef {
+  kind: 'ground' | 'naval';
+  id: string;
+}
+
 export interface SubSectorData {
   id: string;
   /** Compact code e.g. C1-01 */
@@ -95,6 +193,12 @@ export interface SubSectorData {
   borderLines: BorderLineSegment[];
   /** Optional strategic building anchored inside this sub-sector */
   building: BuildingInstance | null;
+  /** True if this sub-sector borders open water (eligible for Naval Yard construction) */
+  isCoastal: boolean;
+  /** Representative coastline point for dock/unload alignment */
+  coastPoint?: Point | null;
+  /** Nearest open water coordinate outside this sub-sector's coastline for ship spawns */
+  waterSpawnPoint?: Point | null;
 }
 
 export interface LandmassData {
@@ -172,6 +276,7 @@ export interface ChunkRuntimeState {
   data: ChunkData;
   subSectors: SubSectorRuntimeState[];
   airports: AirportInstance[];
+  structures: StructureInstance[];
 }
 
 export interface FactionState {
@@ -250,6 +355,8 @@ export interface AirUnit {
   orbitDir: 1 | -1;
   trail: Point[];
   originChunkIndex: number;
+  /** True when the jet is home-based on a friendly Aircraft Carrier */
+  homeCarrierId?: string | null;
 }
 
 export interface AirProjectile {
@@ -457,12 +564,29 @@ export interface EngineSnapshot {
   canBuildAirport: boolean;
   activeEnemyJetCount: number;
   aircraft: AircraftSnapshot[];
+  activeBuildStructure: BuildableStructureId | null;
+  buildStructureCosts: Record<BuildableStructureId, number>;
+  playerBarracksCount: number;
+  playerNavalYardCount: number;
+  playerAaTurretCount: number;
+  playerSquadCount: number;
+  playerSquadCap: number;
+  playerShipCount: number;
+  playerShipCap: number;
+  selectedUnit: SelectedUnitRef | null;
+  selectedUnitLabel: string | null;
+  selectedUnitDetail: string | null;
   selectedSubSector: SelectedSubSectorSnapshot | null;
   selectedLine: { subSectorId: string; lineIndex: number } | null;
   cameraFocusLevel: 'overview' | 'island' | 'subSector';
   focusedLandmassId: string | null;
   focusedLandmassLabel: string | null;
   botsJammedRemainingSec: number;
+  isMultiplayer: boolean;
+  mpRoomCode: string | null;
+  mpConnectionStatus: 'disconnected' | 'connecting' | 'connected';
+  mpPingMs: number | null;
+  empDisruptedRemainingSec: number;
   factions: FactionState[];
   chunks: ChunkTabSnapshot[];
   abilities: AbilitySnapshot[];
@@ -470,6 +594,7 @@ export interface EngineSnapshot {
   matchFinished: boolean;
   playerWon: boolean;
   streakMultiplier: number;
+  matchDurationSec: number;
 }
 
 export interface MatchConfig {
@@ -477,9 +602,14 @@ export interface MatchConfig {
   mapId: string;
   worldSeed: number;
   themeId: string;
+  matchDurationSec?: MatchDurationSec;
   graphics?: GraphicsPreferences;
   features?: Partial<GameFeatures>;
   roster: RosterSlot[];
+  multiplayer?: {
+    roomCode: string;
+    localSlot: string;
+  };
 }
 
 export interface MatchStanding {

@@ -1,6 +1,7 @@
 import { AIRCRAFT_LIST, getAircraftType, type AircraftId } from '@/src/config/aircraft';
-import { getBuildingType } from '@/src/config/buildings';
+import { getBuildingType, getStructureMeta, type BuildableStructureId } from '@/src/config/buildings';
 import { COMBAT_CONFIG } from '@/src/config/combatConfig';
+import { sanitizeMatchDurationSec, type MatchDurationSec } from '@/src/config/economyConfig';
 import { GAME_CONFIG, getStreakMultiplier, type GameFeatures } from '@/src/config/gameConfig';
 import {
   DEFAULT_GRAPHICS_PREFERENCES,
@@ -8,6 +9,7 @@ import {
   sanitizeGraphicsPreferences,
   type GraphicsPreferences,
 } from '@/src/config/graphicsConfig';
+import { getNavalUnitType, type NavalUnitId } from '@/src/config/navalUnits';
 import {
   ABILITY_LIST,
   ABILITY_REGISTRY,
@@ -16,20 +18,33 @@ import {
   type IAbilityContext,
 } from '@/src/config/tacticalRegistry';
 import { resolveTheme, type IThemeConfig } from '@/src/config/theme';
+import { getGroundUnitType, type GroundUnitId } from '@/src/config/units';
 import { WORLD_CONFIG } from '@/src/config/worldConfig';
 import { evaluateBorderLinePlacement, evaluateKnownAccuracy } from './accuracyEvaluator';
 import { AirUnitController } from './airUnitController';
 import { createBotEntity, getBotStrategy, isBotAirDoctrineEnabled } from './botController';
 import { CameraController } from './camera';
 import { applyDamageToTarget, computeSubSectorMaxStats } from './combatMath';
+import {
+  CombatSystem,
+  findLandmassAtPoint,
+  findNearestOpenWaterPoint,
+  isPointInAnyLandmass,
+} from './combatSystem';
 import { pointInPolygon } from './geometry';
+import { GroundUnitController } from './groundUnitController';
+import { NavalUnitController } from './navalUnitController';
 import { ProjectileSystem, type ArtilleryShell } from './projectileSystem';
 import { tacticalRenderer } from './renderer';
 import { createSeededRng } from './rng';
 import { soundEngine } from './sound';
 import { spriteManager } from './spriteManager';
 import { createShuffledOrder, generateWorld } from './worldGenerator';
+import type { SectorStateDelta } from '@/backend/types';
+import { buildMatchStandings } from './matchStandings';
+import type { NetworkClient } from './NetworkClient';
 import type {
+  AaTracer,
   AircraftSnapshot,
   AircraftTargetRef,
   AirportInstance,
@@ -42,81 +57,24 @@ import type {
   FactionState,
   FloatingPopup,
   GamePhase,
+  GroundUnit,
   MatchConfig,
-  MatchStanding,
   MatchSummary,
+  NavalUnit,
   Particle,
   Point,
   RaceProgressEntry,
   SelectedSubSectorSnapshot,
+  SelectedUnitRef,
+  StructureInstance,
   SubSectorRuntimeState,
   TrayLineSlotSnapshot,
   WorldData,
 } from './types';
 
+export { buildMatchStandings };
+
 type SnapshotListener = () => void;
-
-export function buildMatchStandings(
-  factions: FactionState[],
-  totalSubSectors: number,
-  mode: MatchConfig['mode'],
-  mapId: string,
-  mapName: string,
-  worldSeed: number,
-  themeId: string,
-  durationSec: number,
-): MatchSummary {
-  const standings: MatchStanding[] = [...factions]
-    .sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      if (b.subSectorsClaimed !== a.subSectorsClaimed) {
-        return b.subSectorsClaimed - a.subSectorsClaimed;
-      }
-      return b.buildingsHeld - a.buildingsHeld;
-    })
-    .map((f, idx) => ({
-      id: f.id,
-      callsign: f.callsign,
-      colorHex: f.colorHex,
-      isPlayer: f.isPlayer,
-      type: f.type,
-      score: Math.round(f.score),
-      subSectorsClaimed: f.subSectorsClaimed,
-      buildingsHeld: f.buildingsHeld,
-      racesWon: f.racesWon,
-      accuracyPct: f.attempts > 0 ? Math.round(f.totalAccuracy / f.attempts) : 0,
-      perfectCount: f.perfectCount,
-      goodCount: f.goodCount,
-      missCount: f.missCount,
-      bestStreak: f.bestStreak,
-      rank: idx + 1,
-    }));
-
-  const primaryPlayer = standings.find((s) => s.isPlayer) ?? standings[0];
-  const topScore = standings[0]?.score ?? 0;
-  const ties = standings.filter((s) => s.score === topScore).length;
-  let result: MatchSummary['result'] = 'defeat';
-  if (primaryPlayer && primaryPlayer.score === topScore) {
-    result = ties > 1 ? 'draw' : 'victory';
-  }
-
-  return {
-    result,
-    mode,
-    mapId,
-    mapName,
-    worldSeed,
-    themeId,
-    durationSec,
-    standings,
-    playerScore: primaryPlayer?.score ?? 0,
-    playerAccuracyPct: primaryPlayer?.accuracyPct ?? 0,
-    playerSubSectors: primaryPlayer?.subSectorsClaimed ?? 0,
-    playerBuildings: primaryPlayer?.buildingsHeld ?? 0,
-    totalSubSectors,
-    timestamp: Date.now(),
-  };
-}
 
 /**
  * External pure-TypeScript 60fps simulation engine for the chunked 2048x2048 world.
@@ -157,12 +115,18 @@ export class GameEngine {
   private bots: BotEntity[] = [];
   private botAirCooldownByFaction = new Map<string, number>();
   private airUnits = new AirUnitController();
+  private groundUnits = new GroundUnitController();
+  private navalUnits = new NavalUnitController();
+  private combatSystem = new CombatSystem();
   private projectileSystem = new ProjectileSystem();
   private airportSeq = 1;
+  private structureSeq = 1;
+  private matchDurationSec: MatchDurationSec = sanitizeMatchDurationSec(GAME_CONFIG.matchDurationSec);
 
   private focusedLandmassId: string | null = null;
   private selectedSubSectorId: string | null = null;
   private hoveredSubSectorId: string | null = null;
+  private selectedUnit: SelectedUnitRef | null = null;
   private drag: DragState | null = null;
   private pointerScreen: Point | null = null;
   private pointerWorld: Point | null = null;
@@ -174,12 +138,17 @@ export class GameEngine {
   private activeAbility: AbilityId | null = null;
   private repairArmed = false;
   private airportPlacementArmed = false;
+  private activeBuildStructure: BuildableStructureId | null = null;
   private aimingAircraftId: AircraftId | null = null;
 
   private popups: FloatingPopup[] = [];
   private popupSeq = 1;
   private particles: Particle[] = [];
   private lastEventText: string | null = null;
+
+  private networkClient: NetworkClient | null = null;
+  private mpBotTargets = new Map<string, Point>();
+  private mpEmpDisruptedRemainingSec = 0;
 
   private listeners = new Set<SnapshotListener>();
   private lastSnapshotEmitMs = 0;
@@ -270,6 +239,9 @@ export class GameEngine {
   }
 
   private resetMatchState(startPlaying: boolean) {
+    this.matchDurationSec = sanitizeMatchDurationSec(
+      this.config.matchDurationSec ?? GAME_CONFIG.matchDurationSec,
+    );
     this.rng = createSeededRng((this.config.worldSeed ^ 0x9e3779b1) >>> 0);
     this.world = generateWorld(this.config.mapId, this.config.mode, this.config.worldSeed);
 
@@ -298,14 +270,15 @@ export class GameEngine {
         this.subSectorMap.set(data.id, state);
         return state;
       });
-      return { data: chunkData, subSectors, airports: [] };
+      return { data: chunkData, subSectors, airports: [], structures: [] };
     });
 
+    const mpLocalSlot = this.config.multiplayer?.localSlot;
     this.factions = this.config.roster.map((slot) => ({
       id: slot.id,
       callsign: slot.name,
       colorHex: slot.colorHex,
-      isPlayer: slot.type === 'human',
+      isPlayer: mpLocalSlot ? slot.id === mpLocalSlot : slot.type === 'human',
       type: slot.type,
       difficulty: slot.difficulty,
       score: 0,
@@ -350,14 +323,20 @@ export class GameEngine {
       });
 
     this.airUnits.clear();
+    this.groundUnits.clear();
+    this.navalUnits.clear();
+    this.combatSystem.clear();
     this.projectileSystem.clear();
     this.airportSeq = 1;
+    this.structureSeq = 1;
     this.selectedSubSectorId = null;
     this.hoveredSubSectorId = null;
+    this.selectedUnit = null;
     this.drag = null;
     this.activeAbility = null;
     this.repairArmed = false;
     this.airportPlacementArmed = false;
+    this.activeBuildStructure = null;
     this.aimingAircraftId = null;
     this.popups = [];
     for (const p of this.particles) p.active = false;
@@ -393,7 +372,29 @@ export class GameEngine {
     this.emitSnapshot(true);
   }
 
+  attachMultiplayer(client: NetworkClient, localSlot: string) {
+    this.networkClient = client;
+    this.activeHumanFactionId = localSlot;
+    this.mpBotTargets.clear();
+    this.mpEmpDisruptedRemainingSec = 0;
+    for (const f of this.factions) {
+      f.isPlayer = f.id === localSlot;
+    }
+    this.emitSnapshot(true);
+  }
+
+  detachMultiplayer() {
+    this.networkClient = null;
+    this.mpBotTargets.clear();
+    this.mpEmpDisruptedRemainingSec = 0;
+  }
+
+  private isMultiplayer(): boolean {
+    return this.networkClient !== null || Boolean(this.config.multiplayer);
+  }
+
   restartMatch() {
+    if (this.isMultiplayer()) return;
     this.resetMatchState(true);
     this.emitSnapshot(true);
   }
@@ -413,6 +414,7 @@ export class GameEngine {
   }
 
   setActiveHumanFaction(factionId: string) {
+    if (this.isMultiplayer()) return;
     const f = this.factions.find((x) => x.id === factionId && x.isPlayer);
     if (!f) return;
     this.activeHumanFactionId = f.id;
@@ -425,6 +427,7 @@ export class GameEngine {
   }
 
   togglePause() {
+    if (this.isMultiplayer()) return;
     if (this.phase === 'playing') {
       this.phase = 'paused';
       this.drag = null;
@@ -878,6 +881,54 @@ export class GameEngine {
             accuracyBonusPct: mods.accuracyBonusPct,
           });
 
+    // Remote multiplayer: evaluate locally for responsive VFX/feedback, then forward to authoritative server
+    if (this.networkClient && factionId === this.activeHumanFactionId) {
+      faction.attempts += 1;
+      faction.totalAccuracy += evalRes.effectiveAccuracyPct;
+      const tierUpper =
+        evalRes.tier === 'perfect' ? 'PERFECT' : evalRes.tier === 'good' ? 'GOOD' : 'MISS';
+
+      if (evalRes.tier === 'miss') {
+        faction.streak = 0;
+        faction.missCount += 1;
+        sub.slotLockouts[lineIndex] = GAME_CONFIG.scoring.missLockoutSeconds;
+        soundEngine.playMiss();
+        this.shakeIntensity = Math.max(this.shakeIntensity, GAME_CONFIG.juice.shakeMiss);
+        this.spawnPopup('MISS', line.code, dropWorldPt.x, dropWorldPt.y, this.theme.ui.danger, 0.85);
+      } else {
+        if (evalRes.tier === 'perfect') {
+          soundEngine.playPerfect();
+          this.hitstopTimer = GAME_CONFIG.juice.hitstopPerfectSec;
+          this.shakeIntensity = Math.max(this.shakeIntensity, GAME_CONFIG.juice.shakePerfect);
+        } else {
+          soundEngine.playGood();
+          this.hitstopTimer = GAME_CONFIG.juice.hitstopGoodSec;
+        }
+        this.spawnParticles(line.mid.x, line.mid.y, 14, faction.colorHex, 155);
+        this.spawnPopup(
+          line.code,
+          evalRes.label,
+          line.mid.x,
+          line.mid.y - 10,
+          faction.colorHex,
+          0.85,
+        );
+      }
+
+      this.networkClient.sendPlaceLine(
+        subSectorId,
+        lineIndex,
+        tierUpper,
+        evalRes.effectiveAccuracyPct,
+      );
+      this.emitSnapshot(true);
+      return {
+        ok: evalRes.tier !== 'miss',
+        captured: false,
+        tier: evalRes.tier,
+      };
+    }
+
     faction.attempts += 1;
     faction.totalAccuracy += evalRes.effectiveAccuracyPct;
 
@@ -1121,7 +1172,13 @@ export class GameEngine {
       sub.building.pulseTimer = 1;
     }
 
-    // Destroy any Airport stationed inside this neutralized sub-sector
+    // Score penalty on sector loss (clamped to minimum 0)
+    const prevOwner = this.getFaction(ownerId);
+    if (prevOwner) {
+      prevOwner.score = Math.max(0, prevOwner.score - GAME_CONFIG.scoring.subSectorCaptureBonus);
+    }
+
+    // Destroy any Airport and combined-arms Structures stationed inside this neutralized sub-sector
     const ch = this.chunks[sub.data.chunkIndex];
     if (ch) {
       for (let i = ch.airports.length - 1; i >= 0; i--) {
@@ -1129,6 +1186,11 @@ export class GameEngine {
         if (ap.subSectorId === sub.data.id) {
           ch.airports.splice(i, 1);
           this.airUnits.reassignJetsFromAirport(ap.id, ap.ownerId, this.chunks);
+        }
+      }
+      for (let i = ch.structures.length - 1; i >= 0; i--) {
+        if (ch.structures[i].subSectorId === sub.data.id) {
+          ch.structures.splice(i, 1);
         }
       }
     }
@@ -1210,6 +1272,439 @@ export class GameEngine {
     this.emitSnapshot(true);
   }
 
+  private damageStructure(
+    structureId: string,
+    attackerId: string,
+    rawDamage: number,
+    armorPiercing: number,
+    structureMultiplier = 1,
+  ) {
+    for (const ch of this.chunks) {
+      const idx = ch.structures.findIndex((s) => s.id === structureId);
+      if (idx === -1) continue;
+      const st = ch.structures[idx];
+      if (st.ownerId === attackerId) return;
+      const dmg = applyDamageToTarget(st.hp, st.armor, rawDamage, armorPiercing, structureMultiplier);
+      st.hp = dmg.nextHp;
+      st.damageFlashTimer = 1;
+      if (dmg.destroyed) {
+        const meta = getStructureMeta(st.type);
+        ch.structures.splice(idx, 1);
+        soundEngine.playExplosion();
+        this.spawnParticles(st.x, st.y, 26, this.theme.ui.danger, 210);
+        this.spawnPopup(`${meta.shortCode} DESTROYED!`, ch.data.code, st.x, st.y - 12, this.theme.ui.danger, 1.0);
+        this.lastEventText = `${meta.name} destroyed in ${ch.data.code}`;
+      }
+      this.emitSnapshot(true);
+      return;
+    }
+  }
+
+  private getStructureCombatConfig(type: Exclude<BuildableStructureId, 'airport'>) {
+    if (type === 'barracks') return COMBAT_CONFIG.barracks;
+    if (type === 'naval-yard') return COMBAT_CONFIG.navalYard;
+    return COMBAT_CONFIG.aaTurret;
+  }
+
+  canPlaceStructureAt(
+    factionId: string,
+    type: BuildableStructureId,
+    worldPt: Point,
+  ): { valid: boolean; subSector: SubSectorRuntimeState | null } {
+    if (type === 'airport') {
+      if (!this.features.enableAirportsAndJets) return { valid: false, subSector: null };
+      return this.canPlaceAirportAt(factionId, worldPt);
+    }
+    const sub = this.findSubSectorAt(worldPt);
+    if (!sub || sub.ownerId !== factionId) return { valid: false, subSector: null };
+    const cfg = this.getStructureCombatConfig(type);
+    if (cfg.requiresCoastline && !sub.data.isCoastal) return { valid: false, subSector: null };
+
+    const ch = this.chunks[sub.data.chunkIndex];
+    if (!ch) return { valid: false, subSector: null };
+    const countInChunk = ch.structures.filter((s) => s.ownerId === factionId && s.type === type).length;
+    if (countInChunk >= cfg.maxPerChunkPerFaction) return { valid: false, subSector: null };
+
+    if (
+      sub.building &&
+      Math.hypot(worldPt.x - sub.building.x, worldPt.y - sub.building.y) < cfg.minPlacementClearancePx
+    ) {
+      return { valid: false, subSector: null };
+    }
+    if (ch.structures.some((s) => Math.hypot(worldPt.x - s.x, worldPt.y - s.y) < 22)) {
+      return { valid: false, subSector: null };
+    }
+    if (ch.airports.some((a) => Math.hypot(worldPt.x - a.x, worldPt.y - a.y) < 30)) {
+      return { valid: false, subSector: null };
+    }
+    return { valid: true, subSector: sub };
+  }
+
+  buildStructureAt(factionId: string, type: BuildableStructureId, worldPt: Point): boolean {
+    if (type === 'airport') return this.buildAirportAt(factionId, worldPt);
+    if (this.config.mode !== 'tactical') return false;
+    const cfg = this.getStructureCombatConfig(type);
+    if (this.getFactionRequisition(factionId) < cfg.cost) return false;
+    const check = this.canPlaceStructureAt(factionId, type, worldPt);
+    if (!check.valid || !check.subSector) return false;
+
+    if (this.networkClient && factionId === this.activeHumanFactionId) {
+      this.networkClient.sendBuildStructure(type, worldPt.x, worldPt.y);
+      soundEngine.playPerfect();
+      this.emitSnapshot(true);
+      return true;
+    }
+
+    const sub = check.subSector;
+    const ch = this.chunks[sub.data.chunkIndex];
+    const faction = this.getFaction(factionId);
+    if (!ch || !faction) return false;
+
+    const meta = getStructureMeta(type);
+    this.addFactionRequisition(factionId, -cfg.cost);
+    const st: StructureInstance = {
+      id: `${meta.shortCode.toLowerCase()}-${this.structureSeq++}`,
+      type,
+      chunkIndex: ch.data.chunkIndex,
+      subSectorId: sub.data.id,
+      ownerId: factionId,
+      x: worldPt.x,
+      y: worldPt.y,
+      hp: cfg.maxHp,
+      maxHp: cfg.maxHp,
+      armor: cfg.armor,
+      fireCooldownSec: 0,
+      turretAngle: -Math.PI / 2,
+      pulseTimer: 1,
+      damageFlashTimer: 0,
+    };
+    ch.structures.push(st);
+    soundEngine.playPerfect();
+    this.spawnParticles(st.x, st.y, 16, meta.accentHex, 165);
+    this.spawnPopup(`${meta.shortCode} ONLINE`, sub.data.code, st.x, st.y - 14, faction.colorHex, 0.9);
+    this.lastEventText = `${faction.callsign} built ${meta.name} in ${sub.data.code}`;
+    this.emitSnapshot(true);
+    return true;
+  }
+
+  toggleStructurePlacement(type: BuildableStructureId) {
+    if (this.phase !== 'playing' || this.config.mode !== 'tactical') return;
+    if (type === 'airport') {
+      this.toggleAirportPlacement();
+      this.activeBuildStructure = this.airportPlacementArmed ? 'airport' : null;
+      this.emitSnapshot(true);
+      return;
+    }
+    if (this.activeBuildStructure === type) {
+      this.activeBuildStructure = null;
+      this.emitSnapshot(true);
+      return;
+    }
+    const cfg = this.getStructureCombatConfig(type);
+    if (this.getFactionRequisition(this.activeHumanFactionId) < cfg.cost) return;
+    this.drag = null;
+    this.activeAbility = null;
+    this.repairArmed = false;
+    this.airportPlacementArmed = false;
+    this.aimingAircraftId = null;
+    this.activeBuildStructure = type;
+    const meta = getStructureMeta(type);
+    this.lastEventText = meta.requiresCoastline
+      ? `Click inside a captured COASTAL sub-sector to build ${meta.name}`
+      : `Click inside any captured sub-sector to build ${meta.name}`;
+    this.emitSnapshot(true);
+  }
+
+  getFactionStructures(
+    factionId: string,
+    type?: Exclude<BuildableStructureId, 'airport'>,
+  ): StructureInstance[] {
+    const out: StructureInstance[] = [];
+    for (const ch of this.chunks) {
+      for (const st of ch.structures) {
+        if (st.ownerId === factionId && (!type || st.type === type)) {
+          out.push(st);
+        }
+      }
+    }
+    return out;
+  }
+
+  produceGroundUnit(unitId: GroundUnitId, factionId = this.activeHumanFactionId): boolean {
+    if (this.config.mode !== 'tactical') return false;
+    const spec = getGroundUnitType(unitId);
+    const faction = this.getFaction(factionId);
+    const barracksList = this.getFactionStructures(factionId, 'barracks');
+    if (!faction || barracksList.length === 0) return false;
+    if (this.getFactionRequisition(factionId) < spec.cost) return false;
+
+    const cap = COMBAT_CONFIG.barracks.maxSquadsPerBarracks;
+    const open = barracksList.filter((b) => this.groundUnits.countByBarracks(b.id) < cap);
+    if (open.length === 0) return false;
+
+    if (this.networkClient && factionId === this.activeHumanFactionId) {
+      this.networkClient.sendProduceUnit('ground', unitId);
+      soundEngine.playPickup();
+      this.emitSnapshot(true);
+      return true;
+    }
+
+    const selectedSub = this.selectedSubSectorId ? this.subSectorMap.get(this.selectedSubSectorId) : null;
+    const chosen = (selectedSub ? open.find((b) => b.chunkIndex === selectedSub.data.chunkIndex) : null) ?? open[0];
+    const sub = this.subSectorMap.get(chosen.subSectorId);
+    if (!sub) return false;
+
+    const squad = this.groundUnits.spawnSquad({
+      unitId,
+      ownerId: factionId,
+      colorHex: faction.colorHex,
+      barracks: chosen,
+      landmassId: sub.data.landmassId,
+    });
+    this.addFactionRequisition(factionId, -spec.cost);
+    chosen.pulseTimer = 0.85;
+    soundEngine.playPickup();
+    this.spawnParticles(squad.x, squad.y, 10, spec.accentHex, 125);
+    this.spawnPopup(`${spec.shortCode} READY`, '10-Dot Squad', squad.x, squad.y - 12, faction.colorHex, 0.8);
+    this.lastEventText = `${faction.callsign} deployed ${spec.name}`;
+    this.emitSnapshot(true);
+    return true;
+  }
+
+  produceNavalUnit(unitId: NavalUnitId, factionId = this.activeHumanFactionId): boolean {
+    if (this.config.mode !== 'tactical') return false;
+    const spec = getNavalUnitType(unitId);
+    const faction = this.getFaction(factionId);
+    const yards = this.getFactionStructures(factionId, 'naval-yard');
+    if (!faction || yards.length === 0) return false;
+    if (this.getFactionRequisition(factionId) < spec.cost) return false;
+
+    const cap = COMBAT_CONFIG.navalYard.maxShipsPerYard;
+    const open = yards.filter((y) => this.navalUnits.countByYard(y.id) < cap);
+    if (open.length === 0) return false;
+
+    if (this.networkClient && factionId === this.activeHumanFactionId) {
+      this.networkClient.sendProduceUnit('naval', unitId);
+      soundEngine.playPickup();
+      this.emitSnapshot(true);
+      return true;
+    }
+
+    const selectedSub = this.selectedSubSectorId ? this.subSectorMap.get(this.selectedSubSectorId) : null;
+    const chosen = (selectedSub ? open.find((y) => y.chunkIndex === selectedSub.data.chunkIndex) : null) ?? open[0];
+    const sub = this.subSectorMap.get(chosen.subSectorId);
+    const spawnPt = sub?.data.waterSpawnPoint ?? findNearestOpenWaterPoint({ x: chosen.x, y: chosen.y }, this.chunks);
+
+    const ship = this.navalUnits.spawnShip({
+      unitId,
+      ownerId: factionId,
+      colorHex: faction.colorHex,
+      yardId: chosen.id,
+      spawnPt,
+      chunks: this.chunks,
+    });
+    this.addFactionRequisition(factionId, -spec.cost);
+    chosen.pulseTimer = 0.85;
+    soundEngine.playPickup();
+    this.spawnParticles(ship.x, ship.y, 12, spec.accentHex, 130);
+    this.spawnPopup(`${spec.shortCode} LAUNCHED`, spec.roleLabel, ship.x, ship.y - 12, faction.colorHex, 0.85);
+    this.lastEventText = `${faction.callsign} launched ${spec.name}`;
+    this.emitSnapshot(true);
+    return true;
+  }
+
+  selectUnit(ref: SelectedUnitRef | null) {
+    this.selectedUnit = ref;
+    this.emitSnapshot(true);
+  }
+
+  commandSelectedUnit(worldPt: Point): boolean {
+    if (!this.selectedUnit) return false;
+    const humanId = this.activeHumanFactionId;
+
+    if (this.selectedUnit.kind === 'ground') {
+      const sq = this.groundUnits.getSquadById(this.selectedUnit.id);
+      if (!sq || sq.ownerId !== humanId || sq.state === 'EMBARKED') {
+        this.selectedUnit = null;
+        return false;
+      }
+
+      // 1. Friendly Transporter boarding?
+      const friendlyTransporter = this.navalUnits.ships.find(
+        (s) =>
+          s.ownerId === humanId &&
+          s.unitId === 'transporter' &&
+          s.embarkedSquadIds.length < 2 &&
+          Math.hypot(s.x - worldPt.x, s.y - worldPt.y) <= 34,
+      );
+      if (friendlyTransporter) {
+        if (this.networkClient) {
+          this.networkClient.sendCommandUnit({
+            unitKind: 'ground',
+            unitId: sq.id,
+            targetX: friendlyTransporter.x,
+            targetY: friendlyTransporter.y,
+            targetEntityId: friendlyTransporter.id,
+            targetKind: 'ship',
+          });
+        } else {
+          this.groundUnits.commandSquad(sq.id, humanId, { kind: 'ship', shipId: friendlyTransporter.id });
+        }
+        this.lastEventText = 'Infantry ordered to board Transporter';
+        return true;
+      }
+
+      // 2. Enemy squad?
+      const enemySq = this.groundUnits.squads.find(
+        (s) => s.ownerId !== humanId && s.state !== 'EMBARKED' && Math.hypot(s.x - worldPt.x, s.y - worldPt.y) <= 28,
+      );
+      if (enemySq) {
+        if (this.networkClient) {
+          this.networkClient.sendCommandUnit({
+            unitKind: 'ground',
+            unitId: sq.id,
+            targetX: enemySq.x,
+            targetY: enemySq.y,
+            targetEntityId: enemySq.id,
+            targetKind: 'squad',
+          });
+        } else {
+          this.groundUnits.commandSquad(sq.id, humanId, { kind: 'squad', squadId: enemySq.id });
+        }
+        return true;
+      }
+
+      // 3. Enemy sub-sector / structure / airport on click?
+      const hitSub = this.findSubSectorAt(worldPt);
+      if (hitSub && hitSub.ownerId && hitSub.ownerId !== humanId) {
+        if (this.networkClient) {
+          this.networkClient.sendCommandUnit({
+            unitKind: 'ground',
+            unitId: sq.id,
+            targetX: worldPt.x,
+            targetY: worldPt.y,
+            targetEntityId: hitSub.data.id,
+            targetKind: 'subSector',
+          });
+        } else {
+          this.groundUnits.commandSquad(sq.id, humanId, { kind: 'subSector', subSectorId: hitSub.data.id });
+        }
+        return true;
+      }
+
+      // 4. Move to point on same landmass
+      const hitLm = findLandmassAtPoint(worldPt, this.chunks);
+      if (hitLm && hitLm.id === sq.landmassId) {
+        if (this.networkClient) {
+          this.networkClient.sendCommandUnit({
+            unitKind: 'ground',
+            unitId: sq.id,
+            targetX: worldPt.x,
+            targetY: worldPt.y,
+            targetKind: 'point',
+          });
+        } else {
+          this.groundUnits.commandSquad(sq.id, humanId, { kind: 'point', x: worldPt.x, y: worldPt.y });
+        }
+        return true;
+      }
+      return false;
+    }
+
+    // Naval unit orders
+    const ship = this.navalUnits.getShipById(this.selectedUnit.id);
+    if (!ship || ship.ownerId !== humanId) {
+      this.selectedUnit = null;
+      return false;
+    }
+
+    const enemyShip = this.navalUnits.ships.find(
+      (s) => s.ownerId !== humanId && Math.hypot(s.x - worldPt.x, s.y - worldPt.y) <= 34,
+    );
+    if (enemyShip) {
+      if (this.networkClient) {
+        this.networkClient.sendCommandUnit({
+          unitKind: 'naval',
+          unitId: ship.id,
+          targetX: enemyShip.x,
+          targetY: enemyShip.y,
+          targetEntityId: enemyShip.id,
+          targetKind: 'ship',
+        });
+      } else {
+        this.navalUnits.commandShip(ship.id, humanId, { kind: 'ship', shipId: enemyShip.id }, this.chunks);
+      }
+      return true;
+    }
+
+    const hitLm = findLandmassAtPoint(worldPt, this.chunks);
+    const hitSub = this.findSubSectorAt(worldPt);
+    if (ship.unitId === 'transporter' && ship.embarkedSquadIds.length > 0 && hitLm) {
+      const targetSubId = hitSub?.data.id ?? hitLm.subSectorIds[0] ?? '';
+      if (this.networkClient) {
+        this.networkClient.sendCommandUnit({
+          unitKind: 'naval',
+          unitId: ship.id,
+          targetX: worldPt.x,
+          targetY: worldPt.y,
+          targetEntityId: targetSubId,
+          targetKind: 'beach',
+        });
+      } else {
+        this.navalUnits.commandShip(
+          ship.id,
+          humanId,
+          { kind: 'beach', x: worldPt.x, y: worldPt.y, subSectorId: targetSubId, landmassId: hitLm.id },
+          this.chunks,
+        );
+      }
+      this.lastEventText = 'Transporter ordered to beach landing';
+      return true;
+    }
+
+    if (ship.unitId === 'warship' && hitSub && hitSub.ownerId && hitSub.ownerId !== humanId) {
+      if (this.networkClient) {
+        this.networkClient.sendCommandUnit({
+          unitKind: 'naval',
+          unitId: ship.id,
+          targetX: worldPt.x,
+          targetY: worldPt.y,
+          targetEntityId: hitSub.data.id,
+          targetKind: 'subSector',
+        });
+      } else {
+        this.navalUnits.commandShip(
+          ship.id,
+          humanId,
+          { kind: 'subSector', subSectorId: hitSub.data.id },
+          this.chunks,
+        );
+      }
+      return true;
+    }
+
+    if (!isPointInAnyLandmass(worldPt, this.chunks)) {
+      if (this.networkClient) {
+        this.networkClient.sendCommandUnit({
+          unitKind: 'naval',
+          unitId: ship.id,
+          targetX: worldPt.x,
+          targetY: worldPt.y,
+          targetKind: 'point',
+        });
+      } else {
+        this.navalUnits.commandShip(
+          ship.id,
+          humanId,
+          { kind: 'point', x: worldPt.x, y: worldPt.y },
+          this.chunks,
+        );
+      }
+      return true;
+    }
+    return false;
+  }
+
   private canPlaceAirportAt(
     factionId: string,
     worldPt: Point,
@@ -1240,6 +1735,14 @@ export class GameEngine {
     if (this.getFactionRequisition(factionId) < COMBAT_CONFIG.airport.cost) return false;
     const check = this.canPlaceAirportAt(factionId, worldPt);
     if (!check.valid || !check.subSector) return false;
+
+    if (this.networkClient && factionId === this.activeHumanFactionId) {
+      this.networkClient.sendBuildStructure('airport', worldPt.x, worldPt.y);
+      soundEngine.playPerfect();
+      this.emitSnapshot(true);
+      return true;
+    }
+
     const sub = check.subSector;
     const ch = this.chunks[sub.data.chunkIndex];
     const faction = this.getFaction(factionId);
@@ -1273,6 +1776,7 @@ export class GameEngine {
     if (this.phase !== 'playing' || this.config.mode !== 'tactical') return;
     if (this.airportPlacementArmed) {
       this.airportPlacementArmed = false;
+      if (this.activeBuildStructure === 'airport') this.activeBuildStructure = null;
       this.emitSnapshot(true);
       return;
     }
@@ -1282,6 +1786,7 @@ export class GameEngine {
     this.repairArmed = false;
     this.aimingAircraftId = null;
     this.airportPlacementArmed = true;
+    this.activeBuildStructure = 'airport';
     this.lastEventText = 'Click inside any of your captured sub-sectors to build an Airport';
     this.emitSnapshot(true);
   }
@@ -1315,6 +1820,13 @@ export class GameEngine {
     const selectedSub = this.selectedSubSectorId ? this.subSectorMap.get(this.selectedSubSectorId) : null;
     const chosenAirport =
       (selectedSub ? open.find((a) => a.chunkIndex === selectedSub.data.chunkIndex) : null) ?? open[0];
+
+    if (this.networkClient && factionId === this.activeHumanFactionId) {
+      this.networkClient.sendProduceUnit('air', aircraftId, targetRef?.kind === 'subSector' ? targetRef.subSectorId : undefined);
+      soundEngine.playPickup();
+      this.emitSnapshot(true);
+      return true;
+    }
 
     const jet = this.airUnits.spawnJet({
       aircraftId,
@@ -1396,6 +1908,14 @@ export class GameEngine {
     if (!sub || sub.ownerId !== factionId || sub.hp >= sub.maxHp - 0.01) return false;
     if (this.getFactionRequisition(factionId) < COMBAT_CONFIG.repair.cost) return false;
 
+    if (this.networkClient && factionId === this.activeHumanFactionId) {
+      this.networkClient.sendRepairSector(subSectorId);
+      soundEngine.playRepair();
+      this.spawnParticles(sub.data.centroid.x, sub.data.centroid.y, 16, this.theme.ui.success, 160);
+      this.emitSnapshot(true);
+      return true;
+    }
+
     this.addFactionRequisition(factionId, -COMBAT_CONFIG.repair.cost);
     const healAmount = Math.round(sub.maxHp * COMBAT_CONFIG.repair.healFraction);
     sub.hp = Math.min(sub.maxHp, sub.hp + healAmount);
@@ -1463,7 +1983,9 @@ export class GameEngine {
     this.activeAbility = null;
     this.repairArmed = false;
     this.airportPlacementArmed = false;
+    this.activeBuildStructure = null;
     this.aimingAircraftId = null;
+    this.selectedUnit = null;
     this.emitSnapshot(true);
   }
 
@@ -1534,10 +2056,19 @@ export class GameEngine {
     const worldPt = this.screenClientToWorld(clientX, clientY);
     if (!worldPt) return;
 
-    // 1. Airport placement mode (gated by enableAirportsAndJets)
+    // 1. Structure placement mode (Airbase, Barracks, Naval Yard, AA Turret)
+    if (this.activeBuildStructure) {
+      if (this.buildStructureAt(this.activeHumanFactionId, this.activeBuildStructure, worldPt)) {
+        this.activeBuildStructure = null;
+        this.airportPlacementArmed = false;
+      }
+      this.emitSnapshot(true);
+      return;
+    }
     if (this.features.enableAirportsAndJets && this.airportPlacementArmed) {
       if (this.buildAirportAt(this.activeHumanFactionId, worldPt)) {
         this.airportPlacementArmed = false;
+        this.activeBuildStructure = null;
       }
       this.emitSnapshot(true);
       return;
@@ -1608,7 +2139,45 @@ export class GameEngine {
       return;
     }
 
-    // 5. Two-step camera auto-focus: Island/Landmass first -> then Sub-Sector!
+    // 5. Friendly unit selection (Infantry Squad / Naval Ship) or 1-click unit command
+    const clickedFriendlyShip = this.navalUnits.ships.find(
+      (s) => s.ownerId === this.activeHumanFactionId && Math.hypot(s.x - worldPt.x, s.y - worldPt.y) <= 28,
+    );
+    if (clickedFriendlyShip) {
+      // If a ground squad is already selected and clicks our Transporter, board it!
+      if (
+        this.selectedUnit?.kind === 'ground' &&
+        clickedFriendlyShip.unitId === 'transporter' &&
+        clickedFriendlyShip.embarkedSquadIds.length < 2
+      ) {
+        if (this.commandSelectedUnit(worldPt)) {
+          this.emitSnapshot(true);
+          return;
+        }
+      }
+      this.selectedUnit = { kind: 'naval', id: clickedFriendlyShip.id };
+      this.emitSnapshot(true);
+      return;
+    }
+
+    const clickedFriendlySquad = this.groundUnits.squads.find(
+      (s) =>
+        s.ownerId === this.activeHumanFactionId &&
+        s.state !== 'EMBARKED' &&
+        Math.hypot(s.x - worldPt.x, s.y - worldPt.y) <= 22,
+    );
+    if (clickedFriendlySquad) {
+      this.selectedUnit = { kind: 'ground', id: clickedFriendlySquad.id };
+      this.emitSnapshot(true);
+      return;
+    }
+
+    if (this.selectedUnit && this.commandSelectedUnit(worldPt)) {
+      this.emitSnapshot(true);
+      return;
+    }
+
+    // 6. Two-step camera auto-focus: Island/Landmass first -> then Sub-Sector!
     const hitLandmass = this.findLandmassAt(worldPt);
     if (!hitLandmass) {
       return;
@@ -1663,6 +2232,15 @@ export class GameEngine {
     if (!originSub) return 'invalid';
 
     const attackerColor = this.getFaction(attackerId)?.colorHex ?? this.theme.ui.warning;
+    if (this.networkClient && attackerId === this.activeHumanFactionId) {
+      this.networkClient.sendFireArtillery(targetSub.data.id, destPt.x, destPt.y);
+      soundEngine.playArtilleryLaunch();
+      this.spawnParticles(originSub.data.centroid.x, originSub.data.centroid.y, 14, '#F59E0B', 180);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 4);
+      this.lastEventText = `Artillery strike ordered on ${targetSub.data.code}`;
+      return 'launched';
+    }
+
     this.projectileSystem.launchShell({
       attackerId,
       colorHex: attackerColor,
@@ -1722,6 +2300,13 @@ export class GameEngine {
           targetWorldPt ?? undefined,
         ),
       stunAllBots: (dur) => {
+        if (this.networkClient) {
+          this.networkClient.sendUseEmp();
+          soundEngine.playJammer();
+          this.spawnPopup('EMP SENT', `${dur}s JAM`, this.camera.x, this.camera.y, this.theme.canvas.jammedColor, 1.05);
+          this.lastEventText = `EMP Jammer deployed (${dur}s)`;
+          return;
+        }
         for (const bot of this.bots) {
           bot.stunTimerSec = Math.max(bot.stunTimerSec, dur);
           bot.state = 'jammed';
@@ -1766,12 +2351,16 @@ export class GameEngine {
         }
         return Array.from(this.subSectorMap.values()).some(check);
       },
-      hasActiveBots: () => this.bots.length > 0,
+      hasActiveBots: () =>
+        this.isMultiplayer()
+          ? this.factions.some((f) => f.id !== this.activeHumanFactionId)
+          : this.bots.length > 0,
     };
   }
 
   triggerAbility(abilityId: AbilityId) {
     if (this.phase !== 'playing' || this.config.mode !== 'tactical') return;
+    if (this.isMultiplayer() && abilityId === 'sector-snap') return;
     const ability = ABILITY_REGISTRY[abilityId];
     if (!ability) return;
     const mods = this.getFactionModifiers(this.activeHumanFactionId);
@@ -1798,6 +2387,7 @@ export class GameEngine {
     targetSubSectorId?: string | null,
     targetWorldPt?: Point | null,
   ) {
+    if (this.isMultiplayer() && abilityId === 'sector-snap') return;
     const ability = ABILITY_REGISTRY[abilityId];
     const mods = this.getFactionModifiers(this.activeHumanFactionId);
     const effectiveCost = computeEffectiveAbilityCost(ability.cost, mods.supportCostMultiplier);
@@ -1807,7 +2397,9 @@ export class GameEngine {
     if (!ability.canActivate(ctx)) return;
     const result = ability.execute(ctx);
     if (result.executed) {
-      this.addFactionRequisition(this.activeHumanFactionId, -effectiveCost);
+      if (!this.networkClient) {
+        this.addFactionRequisition(this.activeHumanFactionId, -effectiveCost);
+      }
       this.activeAbility = null;
       this.emitSnapshot(true);
     }
@@ -1996,17 +2588,19 @@ export class GameEngine {
   private checkMatchCompletion() {
     if (this.phase !== 'playing') return;
     const allCaptured = Array.from(this.subSectorMap.values()).every((s) => s.ownerId !== null);
-    const timeExpired = this.elapsedSec >= GAME_CONFIG.matchDurationSec;
+    const timeExpired = this.elapsedSec >= this.matchDurationSec;
     if (allCaptured || timeExpired) {
       if (timeExpired) {
-        this.elapsedSec = GAME_CONFIG.matchDurationSec;
+        this.elapsedSec = this.matchDurationSec;
       }
       this.phase = 'finished';
       this.drag = null;
       this.activeAbility = null;
       this.repairArmed = false;
       this.airportPlacementArmed = false;
+      this.activeBuildStructure = null;
       this.aimingAircraftId = null;
+      this.selectedUnit = null;
       this.finishedDelayTimer = 0;
       if (typeof document !== 'undefined') document.body.dataset.state = 'gameover';
       const summary = this.createSummary();
@@ -2030,7 +2624,404 @@ export class GameEngine {
       this.world.seed,
       this.theme.id,
       Math.round(this.elapsedSec * 10) / 10,
+      this.isMultiplayer() ? this.activeHumanFactionId : undefined,
     );
+  }
+
+  /**
+   * Synchronizes the local 60fps GameEngine state from a 10Hz server-authoritative `SectorStateDelta`,
+   * triggering local particles, sound effects, and popups on observed state transitions.
+   */
+  applyServerStateDelta(delta: SectorStateDelta): void {
+    this.elapsedSec = delta.elapsedSec;
+    if (delta.matchDurationSec) {
+      this.matchDurationSec = sanitizeMatchDurationSec(delta.matchDurationSec);
+    }
+    this.mpEmpDisruptedRemainingSec = delta.empRemainingSec ?? 0;
+
+    // Sync factions preserving perspective (`isPlayer` marks the local commander)
+    const serverFactionsById = new Map(delta.factions.map((f) => [f.id, f]));
+    for (const localF of this.factions) {
+      const srv = serverFactionsById.get(localF.id);
+      if (!srv) continue;
+      localF.callsign = srv.callsign;
+      localF.colorHex = srv.colorHex;
+      localF.score = srv.score;
+      localF.subSectorsClaimed = srv.subSectorsClaimed;
+      localF.buildingsHeld = srv.buildingsHeld;
+      localF.attempts = srv.attempts;
+      localF.hits = srv.hits;
+      localF.totalAccuracy = srv.totalAccuracy;
+      localF.streak = srv.streak;
+      localF.bestStreak = srv.bestStreak;
+      localF.perfectCount = srv.perfectCount;
+      localF.goodCount = srv.goodCount;
+      localF.missCount = srv.missCount;
+      localF.racesWon = srv.racesWon;
+      localF.isPlayer = localF.id === this.activeHumanFactionId;
+    }
+
+    for (const [fid, val] of Object.entries(delta.requisitionByFaction)) {
+      this.requisitionByFaction.set(fid, val);
+    }
+
+    const factionMap = new Map(this.factions.map((f) => [f.id, f]));
+    let structureOrOwnerChanged = false;
+
+    for (const dSub of delta.subSectors) {
+      const sub = this.subSectorMap.get(dSub.id);
+      if (!sub) continue;
+
+      const prevOwner = sub.ownerId;
+      const nextOwner = dSub.ownerId;
+      const prevHp = sub.hp;
+      const nextHp = dSub.hp;
+      const prevShield = sub.building?.shieldCharges ?? 0;
+
+      if (prevOwner === null && nextOwner !== null) {
+        structureOrOwnerChanged = true;
+        sub.captureFlashTimer = 1;
+        const winner = factionMap.get(nextOwner);
+        if (winner) {
+          this.spawnParticles(sub.data.centroid.x, sub.data.centroid.y, 28, winner.colorHex, 235);
+          this.spawnPopup(
+            `${winner.callsign} CAPTURED!`,
+            `${sub.data.code} · +${GAME_CONFIG.scoring.subSectorCaptureBonus}`,
+            sub.data.centroid.x,
+            sub.data.centroid.y,
+            winner.colorHex,
+            1.05,
+          );
+          if (winner.id === this.activeHumanFactionId) {
+            soundEngine.playLiberation();
+            this.shakeIntensity = Math.max(this.shakeIntensity, GAME_CONFIG.juice.shakePerfect + 3);
+          } else {
+            soundEngine.playBotClaim();
+          }
+        }
+        if (this.drag?.subSectorId === sub.data.id) {
+          this.drag = null;
+        }
+        if (sub.building) {
+          sub.building.ownerId = nextOwner;
+          sub.building.hp = sub.building.maxHp;
+          sub.building.shieldCharges = dSub.shieldCharges;
+          sub.building.pulseTimer = 1;
+        }
+      } else if (prevOwner !== null && nextOwner === null) {
+        structureOrOwnerChanged = true;
+        sub.scorchTimer = 1;
+        if (sub.building) {
+          sub.building.ownerId = null;
+          sub.building.shieldCharges = 0;
+          sub.building.hp = sub.building.maxHp;
+          sub.building.pulseTimer = 1;
+        }
+        soundEngine.playExplosion();
+        this.shakeIntensity = Math.max(this.shakeIntensity, GAME_CONFIG.juice.shakeArtillery);
+        this.spawnParticles(sub.data.centroid.x, sub.data.centroid.y, 40, this.theme.ui.danger, 270);
+        this.spawnPopup(
+          'NEUTRALIZED!',
+          `${sub.data.code} open for capture`,
+          sub.data.centroid.x,
+          sub.data.centroid.y,
+          this.theme.ui.danger,
+          1.15,
+        );
+      } else if (prevOwner !== null && nextOwner !== null) {
+        if (sub.building) {
+          if (dSub.shieldCharges < prevShield) {
+            sub.building.pulseTimer = 1;
+            soundEngine.playGood();
+            this.spawnParticles(sub.data.centroid.x, sub.data.centroid.y, 20, '#A855F7', 180);
+            this.spawnPopup('SHIELD BLOCKED!', sub.data.code, sub.data.centroid.x, sub.data.centroid.y, '#A855F7', 1.0);
+          }
+          sub.building.shieldCharges = dSub.shieldCharges;
+        }
+        if (nextHp < prevHp - 0.5) {
+          sub.damageFlashTimer = 1;
+          soundEngine.playExplosion();
+          this.shakeIntensity = Math.max(this.shakeIntensity, GAME_CONFIG.juice.shakeArtillery * 0.7);
+          this.spawnParticles(sub.data.centroid.x, sub.data.centroid.y, 14, this.theme.ui.danger, 165);
+          this.spawnPopup(
+            `-${Math.round(prevHp - nextHp)} HP`,
+            `${sub.data.code} · ${Math.ceil(nextHp)}/${dSub.maxHp}`,
+            sub.data.centroid.x,
+            sub.data.centroid.y,
+            this.theme.ui.warning,
+            0.95,
+          );
+        } else if (nextHp > prevHp + 0.5) {
+          sub.repairFlashTimer = 1;
+          soundEngine.playRepair();
+          this.spawnParticles(sub.data.centroid.x, sub.data.centroid.y, 18, this.theme.ui.success, 175);
+          this.spawnPopup(
+            `+${Math.round(nextHp - prevHp)} HP`,
+            `${sub.data.code} · ${Math.ceil(nextHp)}/${dSub.maxHp}`,
+            sub.data.centroid.x,
+            sub.data.centroid.y,
+            this.theme.ui.success,
+            1.0,
+          );
+        }
+      }
+
+      // Sync placed border lines & trigger rival placement sparkles
+      const nextPlaced: SubSectorRuntimeState['placedByFaction'] = {};
+      for (const [fid, lineMap] of Object.entries(dSub.placedByFaction)) {
+        nextPlaced[fid] = {};
+        const prevMap = sub.placedByFaction[fid] ?? {};
+        const fColor = factionMap.get(fid)?.colorHex ?? '#94A3B8';
+        for (const [idxStr, entry] of Object.entries(lineMap)) {
+          const idx = Number(idxStr);
+          const isNew = !prevMap[idx];
+          if (isNew && fid !== this.activeHumanFactionId) {
+            const line = sub.data.borderLines[idx];
+            if (line) {
+              soundEngine.playBotClaim();
+              this.spawnParticles(line.mid.x, line.mid.y, 8, fColor, 120);
+            }
+          }
+          nextPlaced[fid][idx] = {
+            lineIndex: entry.lineIndex,
+            accuracyPct: entry.accuracyPct,
+            tier: entry.tier,
+            placedAtSec: entry.placedAtSec,
+            flashTimer: isNew ? 1 : (prevMap[idx]?.flashTimer ?? 0),
+          };
+        }
+      }
+
+      sub.ownerId = nextOwner;
+      sub.hp = nextHp;
+      sub.maxHp = dSub.maxHp;
+      sub.armor = dSub.armor;
+      sub.placedByFaction = nextPlaced;
+      if (nextOwner !== null) {
+        for (let i = 0; i < sub.slotLockouts.length; i++) sub.slotLockouts[i] = 0;
+      }
+    }
+
+    if (structureOrOwnerChanged) {
+      this.recountFactionTotals();
+    }
+
+    // Sync bots target coordinates (lerped smoothly at 60fps in loop())
+    for (const dBot of delta.bots) {
+      this.mpBotTargets.set(dBot.factionId, { x: dBot.cursorX, y: dBot.cursorY });
+      const bot = this.bots.find((b) => b.factionId === dBot.factionId);
+      if (bot) {
+        bot.state = dBot.state;
+        bot.stunTimerSec = dBot.stunTimerSec;
+      }
+    }
+
+    // Sync artillery shells (preserve existing trails where possible)
+    const prevTrails = new Map(this.projectileSystem.shells.map((s) => [s.id, s.trail]));
+    const newShellIds = new Set<string>();
+    this.projectileSystem.shells.length = 0;
+    for (const s of delta.artilleryShells) {
+      newShellIds.add(s.id);
+      const prevTrail = prevTrails.get(s.id);
+      const shell: ArtilleryShell = {
+        id: s.id,
+        attackerId: s.attackerId,
+        colorHex: s.colorHex,
+        originX: s.originX,
+        originY: s.originY,
+        targetX: s.targetX,
+        targetY: s.targetY,
+        targetSubSectorId: s.targetSubSectorId,
+        rawDamage: s.rawDamage,
+        armorPiercing: s.armorPiercing,
+        progress: s.progress,
+        durationSec: s.durationSec,
+        arcHeightPx: s.arcHeightPx,
+        trail: prevTrail ?? [{ x: s.originX, y: s.originY }],
+      };
+      if (!prevTrail) {
+        soundEngine.playArtilleryLaunch();
+      }
+      this.projectileSystem.shells.push(shell);
+    }
+
+    // Sync combined-arms structures (Airbases, Barracks, Naval Yards, AA Turrets)
+    if (delta.structures) {
+      for (const ch of this.chunks) {
+        ch.airports = [];
+        ch.structures = [];
+      }
+      for (const ds of delta.structures) {
+        const ch = this.chunks[ds.chunkIndex];
+        if (!ch) continue;
+        if (ds.type === 'airport') {
+          ch.airports.push({
+            id: ds.id,
+            chunkIndex: ds.chunkIndex,
+            subSectorId: ds.subSectorId,
+            ownerId: ds.ownerId,
+            x: ds.x,
+            y: ds.y,
+            hp: ds.hp,
+            maxHp: ds.maxHp,
+            armor: ds.armor,
+            pulseTimer: 0,
+            damageFlashTimer: 0,
+          });
+        } else {
+          ch.structures.push({
+            id: ds.id,
+            type: ds.type,
+            chunkIndex: ds.chunkIndex,
+            subSectorId: ds.subSectorId,
+            ownerId: ds.ownerId,
+            x: ds.x,
+            y: ds.y,
+            hp: ds.hp,
+            maxHp: ds.maxHp,
+            armor: ds.armor,
+            fireCooldownSec: 0,
+            turretAngle: ds.turretAngle ?? -Math.PI / 2,
+            pulseTimer: 0,
+            damageFlashTimer: 0,
+          });
+        }
+      }
+    }
+
+    // Sync infantry squads
+    if (delta.groundUnits) {
+      this.groundUnits.squads = delta.groundUnits.map((dg) => ({
+        id: dg.id,
+        unitId: dg.unitId,
+        ownerId: dg.ownerId,
+        colorHex: dg.colorHex,
+        homeBarracksId: dg.homeBarracksId,
+        landmassId: dg.landmassId,
+        x: dg.x,
+        y: dg.y,
+        angle: dg.angle,
+        hp: dg.hp,
+        maxHp: dg.maxHp,
+        armor: getGroundUnitType(dg.unitId).armor,
+        dotCount: getGroundUnitType(dg.unitId).dotCount,
+        state: dg.state,
+        target: null,
+        embarkedShipId: dg.embarkedShipId,
+        fireCooldownSec: 0,
+        damageFlashTimer: 0,
+      }));
+    }
+
+    // Sync naval fleet
+    if (delta.navalUnits) {
+      this.navalUnits.ships = delta.navalUnits.map((dn) => ({
+        id: dn.id,
+        unitId: dn.unitId,
+        ownerId: dn.ownerId,
+        colorHex: dn.colorHex,
+        homeYardId: dn.homeYardId,
+        x: dn.x,
+        y: dn.y,
+        angle: dn.angle,
+        hp: dn.hp,
+        maxHp: dn.maxHp,
+        armor: getNavalUnitType(dn.unitId).armor,
+        state: dn.state,
+        target: null,
+        waypoints: [],
+        embarkedSquadIds: [...dn.embarkedSquadIds],
+        navalFireCooldownSec: 0,
+        aaFireCooldownSec: 0,
+        damageFlashTimer: 0,
+        pulseTimer: 0,
+      }));
+    }
+
+    // Sync air wing
+    if (delta.airUnits) {
+      const prevJets = new Map(this.airUnits.jets.map((j) => [j.id, j]));
+      this.airUnits.jets = delta.airUnits.map((dj) => {
+        const prev = prevJets.get(dj.id);
+        const spec = getAircraftType(dj.aircraftId);
+        return {
+          id: dj.id,
+          aircraftId: dj.aircraftId,
+          ownerId: dj.ownerId,
+          colorHex: dj.colorHex,
+          homeAirportId: dj.homeAirportId,
+          padIndex: dj.padIndex,
+          state: dj.state,
+          fuel: dj.fuel,
+          maxFuel: dj.maxFuel,
+          ammo: dj.ammo,
+          maxAmmo: dj.maxAmmo,
+          isWinchester: dj.ammo <= 0,
+          animName: dj.state === 'CRASHING' ? 'death_crash' : dj.state === 'LANDING' || dj.state === 'REFUELING' || dj.state === 'LAUNCHING' ? 'parked_open' : 'fly_cruise',
+          animTimeSec: prev?.animTimeSec ?? 0,
+          stateTimerSec: prev?.stateTimerSec ?? 0,
+          attackAnimTimerSec: 0,
+          x: dj.x,
+          y: dj.y,
+          angle: dj.angle,
+          hp: dj.hp,
+          maxHp: dj.maxHp,
+          armor: spec.armor,
+          fireCooldownSec: 0,
+          damageFlashTimer: prev?.damageFlashTimer ?? 0,
+          target: null,
+          manualTarget: false,
+          orbitDir: prev?.orbitDir ?? 1,
+          trail: prev ? [...prev.trail.slice(-12), { x: dj.x, y: dj.y }] : [{ x: dj.x, y: dj.y }],
+          originChunkIndex: prev?.originChunkIndex ?? 0,
+          homeCarrierId: dj.homeCarrierId ?? null,
+        };
+      });
+    }
+
+    // Sync AA / combined-arms tracers
+    if (delta.aaTracers) {
+      for (const dt of delta.aaTracers) {
+        if (!this.combatSystem.tracers.some((t) => t.id === dt.id)) {
+          this.combatSystem.emitTracer(dt.ownerId, dt.colorHex, dt.x1, dt.y1, dt.x2, dt.y2, 0.22);
+        }
+      }
+    }
+
+    if (delta.lastEventText) {
+      this.lastEventText = delta.lastEventText;
+    }
+
+    if (delta.phase === 'finished' && this.phase !== 'finished') {
+      this.phase = 'finished';
+      this.drag = null;
+      this.activeAbility = null;
+      this.repairArmed = false;
+      this.airportPlacementArmed = false;
+      this.aimingAircraftId = null;
+      if (typeof document !== 'undefined') document.body.dataset.state = 'gameover';
+      const summary = delta.summary
+        ? buildMatchStandings(
+            this.factions,
+            delta.summary.totalSubSectors,
+            delta.summary.mode,
+            delta.summary.mapId,
+            delta.summary.mapName,
+            delta.summary.worldSeed,
+            this.theme.id,
+            delta.summary.durationSec,
+            this.activeHumanFactionId,
+          )
+        : this.createSummary();
+      if (summary.result === 'victory') soundEngine.playVictory();
+      else soundEngine.playDefeat();
+      if (!this.summaryDispatched) {
+        this.summaryDispatched = true;
+        this.onMatchComplete?.(summary);
+      }
+    }
+
+    this.emitSnapshot(false);
   }
 
   private spawnParticles(x: number, y: number, count: number, color: string, speed = 170) {
@@ -2144,6 +3135,31 @@ export class GameEngine {
     if (this.phase === 'playing') {
       if (this.hitstopTimer > 0) {
         this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
+      } else if (this.isMultiplayer()) {
+        // Authoritative simulation runs on the server at 10Hz; smooth local interpolation only!
+        this.elapsedSec = Math.min(this.matchDurationSec, this.elapsedSec + dt);
+        this.combatSystem.updateTracers(dt);
+        for (const bot of this.bots) {
+          const target = this.mpBotTargets.get(bot.factionId);
+          if (target) {
+            const blend = Math.min(1, dt * 12);
+            bot.cursor.x += (target.x - bot.cursor.x) * blend;
+            bot.cursor.y += (target.y - bot.cursor.y) * blend;
+            bot.trail.push({ x: bot.cursor.x, y: bot.cursor.y });
+            if (bot.trail.length > 14) bot.trail.shift();
+          }
+          if (bot.stunTimerSec > 0) {
+            bot.stunTimerSec = Math.max(0, bot.stunTimerSec - dt);
+          }
+        }
+        for (const shell of this.projectileSystem.shells) {
+          shell.progress = Math.min(0.99, shell.progress + dt / Math.max(0.05, shell.durationSec));
+          const pos = ProjectileSystem.evaluatePosition(shell);
+          shell.trail.push({ x: pos.x, y: pos.y });
+          if (shell.trail.length > COMBAT_CONFIG.artillery.trailMaxPoints) {
+            shell.trail.shift();
+          }
+        }
       } else {
         this.elapsedSec += dt;
         if (this.config.mode === 'tactical') {
@@ -2155,24 +3171,8 @@ export class GameEngine {
         }
         this.updateBots(dt);
         this.updateProjectiles(dt);
-        if (this.features.enableAirportsAndJets) {
-          this.updateBotAirDoctrine(dt);
-          this.airUnits.update(dt, this.chunks, this.subSectorMap, {
-            onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
-            onDamageAirport: (apId, atk, raw, ap, mult) => this.damageAirport(apId, atk, raw, ap, mult),
-            onDamageBuilding: (subId, bId, atk, raw, ap, mult) =>
-              this.damageBuilding(subId, bId, atk, raw, ap, mult),
-            onJetDestroyed: (jet, reason) => {
-              soundEngine.playExplosion();
-              this.spawnParticles(jet.x, jet.y, 18, this.theme.ui.danger, 210);
-              this.spawnPopup(reason === 'fuel' ? 'FUEL EMPTY!' : 'SPLASH!', getAircraftType(jet.aircraftId).shortCode, jet.x, jet.y - 10, this.theme.ui.danger, 0.8);
-            },
-            onJetRelaunched: (jet) => this.spawnParticles(jet.x, jet.y, 8, jet.colorHex, 120),
-            onImpactVfx: (x, y, colorHex, kind) =>
-              this.spawnParticles(x, y, kind === 'tracer' ? 4 : 8, colorHex, kind === 'precision' ? 185 : 115),
-            onFireSfx: () => undefined,
-          });
-        }
+        this.combatSystem.updateTracers(dt);
+        this.stepCombinedArms(dt, true);
         this.checkMatchCompletion();
       }
       this.updateEffects(dt);
@@ -2206,8 +3206,12 @@ export class GameEngine {
     const activeHuman = this.getActiveHuman();
     const airEnabled = this.features.enableAirportsAndJets;
     const airportPlacementValid =
-      airEnabled && this.airportPlacementArmed && this.pointerWorld
+      airEnabled && (this.airportPlacementArmed || this.activeBuildStructure === 'airport') && this.pointerWorld
         ? this.canPlaceAirportAt(this.activeHumanFactionId, this.pointerWorld).valid
+        : false;
+    const buildStructureValid =
+      this.activeBuildStructure && this.pointerWorld
+        ? this.canPlaceStructureAt(this.activeHumanFactionId, this.activeBuildStructure, this.pointerWorld).valid
         : false;
 
     tacticalRenderer.renderWorld({
@@ -2234,14 +3238,119 @@ export class GameEngine {
       pointerWorld: this.pointerWorld,
       artilleryArmed: this.activeAbility === 'artillery-strike',
       repairArmed: this.repairArmed,
-      airportPlacementArmed: airEnabled && this.airportPlacementArmed,
+      airportPlacementArmed: airEnabled && this.airportPlacementArmed && this.activeBuildStructure === null,
       airportPlacementValid,
       aimingAircraftId: airEnabled ? this.aimingAircraftId : null,
       shakeOffset,
       activeHumanId: activeHuman?.id ?? '',
       activeHumanColorHex: activeHuman?.colorHex ?? GAME_CONFIG.defaults.playerColorHex,
       graphics: this.graphics,
+      groundUnits: this.groundUnits.squads,
+      navalUnits: this.navalUnits.ships,
+      aaTracers: this.combatSystem.tracers,
+      selectedUnit: this.selectedUnit,
+      activeBuildStructure: this.activeBuildStructure,
+      buildStructureValid,
     });
+  }
+
+  private stepCombinedArms(dt: number, emitVfx: boolean) {
+    // 1. Land Infantry Squads (10-dot squads)
+    this.groundUnits.update(dt, this.chunks, this.subSectorMap, this.navalUnits.ships, {
+      onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
+      onDamageStructure: (stId, atk, raw, ap) => this.damageStructure(stId, atk, raw, ap, 1),
+      onDamageAirport: (apId, atk, raw, ap) => this.damageAirport(apId, atk, raw, ap, 1),
+      onSquadEmbarked: emitVfx
+        ? (sq, ship) => {
+            this.spawnParticles(ship.x, ship.y, 10, '#34D399', 120);
+            this.spawnPopup('EMBARKED', `${ship.embarkedSquadIds.length}/2`, ship.x, ship.y - 12, '#34D399', 0.8);
+          }
+        : undefined,
+      onSquadDestroyed: emitVfx
+        ? (sq) => {
+            this.spawnParticles(sq.x, sq.y, 14, this.theme.ui.danger, 150);
+          }
+        : undefined,
+      onFireTracer: (ownerId, colorHex, x1, y1, x2, y2) => {
+        this.combatSystem.emitTracer(ownerId, colorHex, x1, y1, x2, y2, 0.16);
+      },
+    });
+
+    // 2. Navy Fleet (Transporter, AA Frigate, Destroyer, Aircraft Carrier)
+    this.navalUnits.update(
+      dt,
+      this.chunks,
+      this.subSectorMap,
+      this.airUnits.jets,
+      this.groundUnits.squads,
+      {
+        onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
+        onDamageJet: (jetId, atk, raw, ap) => {
+          this.airUnits.damageJet(jetId, atk, raw, ap);
+        },
+        onShipDestroyed: emitVfx
+          ? (ship) => {
+              soundEngine.playExplosion();
+              this.spawnParticles(ship.x, ship.y, 24, this.theme.ui.danger, 220);
+              this.spawnPopup('SUNK!', getNavalUnitType(ship.unitId).shortCode, ship.x, ship.y - 12, this.theme.ui.danger, 0.95);
+            }
+          : undefined,
+        onSquadsUnloaded: emitVfx
+          ? (ship, ids, pt) => {
+              this.spawnParticles(pt.x, pt.y, 14, '#34D399', 145);
+              this.spawnPopup('LANDED!', `${ids.length} Squad`, pt.x, pt.y - 14, '#34D399', 0.9);
+            }
+          : undefined,
+        onFireTracer: (ownerId, colorHex, x1, y1, x2, y2) => {
+          this.combatSystem.emitTracer(ownerId, colorHex, x1, y1, x2, y2, 0.22);
+        },
+      },
+    );
+
+    // 3. Automated AA Defense Turrets
+    this.combatSystem.updateAaTurrets(dt, this.chunks, this.airUnits.jets, {
+      getFactionColor: (fid) => this.getFaction(fid)?.colorHex ?? '#F43F5E',
+      onDamageJet: (jetId, atk, raw, ap) => {
+        this.airUnits.damageJet(jetId, atk, raw, ap);
+      },
+    });
+
+    // 4. Air Wing (supports landing/refueling/rearming on friendly Aircraft Carriers!)
+    if (this.features.enableAirportsAndJets) {
+      this.updateBotAirDoctrine(dt);
+      this.airUnits.update(
+        dt,
+        this.chunks,
+        this.subSectorMap,
+        {
+          onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
+          onDamageAirport: (apId, atk, raw, ap, mult) => this.damageAirport(apId, atk, raw, ap, mult),
+          onDamageBuilding: (subId, bId, atk, raw, ap, mult) =>
+            this.damageBuilding(subId, bId, atk, raw, ap, mult),
+          onJetDestroyed: emitVfx
+            ? (jet, reason) => {
+                soundEngine.playExplosion();
+                this.spawnParticles(jet.x, jet.y, 18, this.theme.ui.danger, 210);
+                this.spawnPopup(
+                  reason === 'fuel' ? 'FUEL EMPTY!' : 'SPLASH!',
+                  getAircraftType(jet.aircraftId).shortCode,
+                  jet.x,
+                  jet.y - 10,
+                  this.theme.ui.danger,
+                  0.8,
+                );
+              }
+            : () => undefined,
+          onJetRelaunched: emitVfx ? (jet) => this.spawnParticles(jet.x, jet.y, 8, jet.colorHex, 120) : undefined,
+          onImpactVfx: emitVfx
+            ? (x, y, colorHex, kind) =>
+                this.spawnParticles(x, y, kind === 'tracer' ? 4 : 8, colorHex, kind === 'precision' ? 185 : 115)
+            : () => undefined,
+          onFireSfx: () => undefined,
+        },
+        this.navalUnits.ships,
+      );
+    }
   }
 
   private buildSnapshot(): EngineSnapshot {
@@ -2341,7 +3450,9 @@ export class GameEngine {
       }
     }
 
-    const abilities = ABILITY_LIST.map((ab) => {
+    const abilities = ABILITY_LIST.filter(
+      (ab) => !this.isMultiplayer() || ab.id !== 'sector-snap',
+    ).map((ab) => {
       const effectiveCost = computeEffectiveAbilityCost(ab.cost, mods.supportCostMultiplier);
       return {
         id: ab.id,
@@ -2397,7 +3508,40 @@ export class GameEngine {
 
     const maxBotStun = this.bots.reduce((m, b) => Math.max(m, b.stunTimerSec), 0);
     const summary = this.phase === 'finished' ? this.createSummary() : null;
-    const remainingSec = Math.max(0, Math.ceil(GAME_CONFIG.matchDurationSec - this.elapsedSec));
+    const remainingSec = Math.max(0, Math.ceil(this.matchDurationSec - this.elapsedSec));
+
+    const barracksCount = this.getFactionStructures(activeHuman.id, 'barracks').length;
+    const navalYardCount = this.getFactionStructures(activeHuman.id, 'naval-yard').length;
+    const aaTurretCount = this.getFactionStructures(activeHuman.id, 'aa-turret').length;
+    const playerSquadCount = this.groundUnits.countByFaction(activeHuman.id);
+    const playerSquadCap = barracksCount * COMBAT_CONFIG.barracks.maxSquadsPerBarracks;
+    const playerShipCount = this.navalUnits.countByFaction(activeHuman.id);
+    const playerShipCap = navalYardCount * COMBAT_CONFIG.navalYard.maxShipsPerYard;
+
+    let selectedUnitLabel: string | null = null;
+    let selectedUnitDetail: string | null = null;
+    if (this.selectedUnit?.kind === 'ground') {
+      const sq = this.groundUnits.getSquadById(this.selectedUnit.id);
+      if (sq && sq.ownerId === activeHuman.id) {
+        selectedUnitLabel = `INF · ${Math.ceil(sq.hp)}/${sq.maxHp}`;
+        selectedUnitDetail = `${GroundUnitController.getVisibleDotCount(sq)}/10 dots · ${sq.state}`;
+      }
+    } else if (this.selectedUnit?.kind === 'naval') {
+      const sh = this.navalUnits.getShipById(this.selectedUnit.id);
+      if (sh && sh.ownerId === activeHuman.id) {
+        const nSpec = getNavalUnitType(sh.unitId);
+        selectedUnitLabel = `${nSpec.shortCode} · ${Math.ceil(sh.hp)}/${sh.maxHp}`;
+        selectedUnitDetail =
+          sh.unitId === 'transporter'
+            ? `${sh.embarkedSquadIds.length}/2 squads · ${sh.state}`
+            : sh.unitId === 'carrier'
+              ? `${this.airUnits.countByCarrier(sh.id)}/4 pads · ${sh.state}`
+              : sh.state;
+      }
+    }
+
+    const netSnap = this.networkClient?.getSnapshot();
+    const isMp = this.isMultiplayer();
 
     return {
       phase: this.phase,
@@ -2413,9 +3557,11 @@ export class GameEngine {
       capturedCount,
       totalSubSectors: this.world.totalSubSectors,
       activeHumanFactionId: activeHuman.id,
-      humanFactions: this.factions
-        .filter((f) => f.isPlayer)
-        .map((f) => ({ id: f.id, callsign: f.callsign, colorHex: f.colorHex })),
+      humanFactions: isMp
+        ? [{ id: activeHuman.id, callsign: activeHuman.callsign, colorHex: activeHuman.colorHex }]
+        : this.factions
+            .filter((f) => f.isPlayer)
+            .map((f) => ({ id: f.id, callsign: f.callsign, colorHex: f.colorHex })),
       requisition: req,
       maxRequisition: GAME_CONFIG.tactical.maxRequisition,
       reqPerSec: Number(mods.reqPerSec.toFixed(1)),
@@ -2437,6 +3583,23 @@ export class GameEngine {
       canBuildAirport: airEnabled && this.config.mode === 'tactical' && req >= COMBAT_CONFIG.airport.cost && hasBuildSlot,
       activeEnemyJetCount: airEnabled ? this.airUnits.jets.filter((j) => j.ownerId !== activeHuman.id).length : 0,
       aircraft,
+      activeBuildStructure: this.activeBuildStructure,
+      buildStructureCosts: {
+        airport: COMBAT_CONFIG.airport.cost,
+        barracks: COMBAT_CONFIG.barracks.cost,
+        'naval-yard': COMBAT_CONFIG.navalYard.cost,
+        'aa-turret': COMBAT_CONFIG.aaTurret.cost,
+      },
+      playerBarracksCount: barracksCount,
+      playerNavalYardCount: navalYardCount,
+      playerAaTurretCount: aaTurretCount,
+      playerSquadCount,
+      playerSquadCap,
+      playerShipCount,
+      playerShipCap,
+      selectedUnit: selectedUnitLabel ? this.selectedUnit : null,
+      selectedUnitLabel,
+      selectedUnitDetail,
       selectedSubSector,
       selectedLine: this.drag
         ? { subSectorId: this.drag.subSectorId, lineIndex: this.drag.lineIndex }
@@ -2454,6 +3617,11 @@ export class GameEngine {
         return `${entry.chunk.data.code} · ISLAND ${lmIdx + 1}`;
       })(),
       botsJammedRemainingSec: Number(maxBotStun.toFixed(1)),
+      isMultiplayer: isMp,
+      mpRoomCode: this.config.multiplayer?.roomCode ?? netSnap?.activeRoom?.code ?? null,
+      mpConnectionStatus: netSnap?.connectionStatus ?? 'disconnected',
+      mpPingMs: netSnap?.pingMs ?? null,
+      empDisruptedRemainingSec: this.mpEmpDisruptedRemainingSec,
       factions: this.factions.map((f) => ({ ...f, score: Math.round(f.score) })),
       chunks,
       abilities,
@@ -2461,6 +3629,7 @@ export class GameEngine {
       matchFinished: this.phase === 'finished',
       playerWon: summary?.result === 'victory',
       streakMultiplier: getStreakMultiplier(activeHuman.streak),
+      matchDurationSec: this.matchDurationSec,
     };
   }
 
@@ -2475,6 +3644,30 @@ export class GameEngine {
 
   getChunkAirports(chunkIndex: number): AirportInstance[] {
     return this.chunks[chunkIndex]?.airports ?? [];
+  }
+
+  getChunkStructures(chunkIndex: number): StructureInstance[] {
+    return this.chunks[chunkIndex]?.structures ?? [];
+  }
+
+  getGroundUnits(): GroundUnit[] {
+    return this.groundUnits.squads;
+  }
+
+  getNavalUnits(): NavalUnit[] {
+    return this.navalUnits.ships;
+  }
+
+  getAaTracers(): AaTracer[] {
+    return this.combatSystem.tracers;
+  }
+
+  getActiveBuildStructure(): BuildableStructureId | null {
+    return this.activeBuildStructure;
+  }
+
+  getSelectedUnit(): SelectedUnitRef | null {
+    return this.selectedUnit;
   }
 
   getAirUnits() {
@@ -2503,20 +3696,10 @@ export class GameEngine {
           if (mods.scorePerSec > 0) f.score += mods.scorePerSec * dt;
         }
       }
-      this.updateBotAirDoctrine(dt);
     }
     this.updateProjectiles(dt);
-    if (this.features.enableAirportsAndJets) {
-      this.airUnits.update(dt, this.chunks, this.subSectorMap, {
-        onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
-        onDamageAirport: (apId, atk, raw, ap, mult) => this.damageAirport(apId, atk, raw, ap, mult),
-        onDamageBuilding: (subId, bId, atk, raw, ap, mult) =>
-          this.damageBuilding(subId, bId, atk, raw, ap, mult),
-        onJetDestroyed: () => undefined,
-        onImpactVfx: () => undefined,
-        onFireSfx: () => undefined,
-      });
-    }
+    this.combatSystem.updateTracers(dt);
+    this.stepCombinedArms(dt, false);
     this.checkMatchCompletion();
     this.emitSnapshot(true);
   }

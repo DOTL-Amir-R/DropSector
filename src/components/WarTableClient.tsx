@@ -4,10 +4,13 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  Anchor,
   ArrowLeft,
+  Building2,
   ChevronDown,
   ChevronUp,
   Crosshair,
+  Footprints,
   Globe,
   Home,
   Layers,
@@ -19,22 +22,34 @@ import {
   Plus,
   RotateCcw,
   Shield,
+  Ship,
   Sparkles,
   Timer,
   Trophy,
   Volume2,
   VolumeX,
+  Wifi,
+  WifiOff,
   Wrench,
   X,
   Zap,
 } from 'lucide-react';
+import { ALL_PLAYER_SLOTS } from '@/backend/types';
+import {
+  getStructureMeta,
+  STRUCTURE_LIST,
+  type BuildableStructureId,
+} from '@/src/config/buildings';
 import { COMBAT_CONFIG } from '@/src/config/combatConfig';
 import { GAME_CONFIG } from '@/src/config/gameConfig';
+import { NAVAL_UNIT_LIST } from '@/src/config/navalUnits';
 import type { AbilityId } from '@/src/config/tacticalRegistry';
+import { GROUND_UNIT_LIST } from '@/src/config/units';
 import { CHUNK_LABELS } from '@/src/config/worldConfig';
 import { GameEngine } from '@/src/engine/GameEngine';
+import { networkClient } from '@/src/engine/NetworkClient';
 import { soundEngine } from '@/src/engine/sound';
-import type { MatchSummary } from '@/src/engine/types';
+import type { MatchSummary, RosterSlot } from '@/src/engine/types';
 import { sessionStore } from '@/src/store/sessionStore';
 import { SegmentTrayPiece } from './SegmentTrayPiece';
 
@@ -118,13 +133,29 @@ export function WarTableClient() {
     engine.getSnapshot,
   );
 
+  const netSnapshot = useSyncExternalStore(
+    networkClient.subscribe,
+    networkClient.getSnapshot,
+    networkClient.getServerSnapshot,
+  );
+
   const handleMatchComplete = useCallback(
     (summary: MatchSummary) => {
       sessionStore.saveMatchSummary(summary);
-      router.push('/debrief');
+      router.push(engine.getSnapshot().isMultiplayer ? '/debrief?mp=1' : '/debrief');
     },
-    [router],
+    [engine, router],
   );
+
+  const handleReturnToLobby = useCallback(() => {
+    const isMp = engine.getSnapshot().isMultiplayer;
+    engine.detachMultiplayer();
+    engine.detachCanvas();
+    if (isMp) {
+      void networkClient.leaveRoom();
+    }
+    router.push('/');
+  }, [engine, router]);
 
   const handleCanvasAction = useCallback(
     (clientX: number, clientY: number) => {
@@ -141,19 +172,84 @@ export function WarTableClient() {
 
   useEffect(() => {
     engine.setOnMatchComplete(handleMatchComplete);
+    let cancelled = false;
+    let unsubscribeNet: (() => void) | null = null;
+
+    const isMpQuery =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('mp') === '1';
 
     if (!initializedRef.current) {
       initializedRef.current = true;
       sessionStore.hydrate();
       const latest = sessionStore.getSnapshot().config;
       soundEngine.setMuted(latest.muted);
-      engine.configureAndStart({
-        mode: latest.mode,
-        mapId: latest.mapId,
-        worldSeed: latest.worldSeed,
-        themeId: latest.themeId,
-        graphics: latest.graphics,
-        roster: latest.roster,
+
+      if (isMpQuery) {
+        void networkClient.restoreActiveRoomIfNeeded().then((restored) => {
+          if (cancelled) return;
+          if (!restored) {
+            router.push('/');
+            return;
+          }
+          const { room, slot, delta } = restored;
+          const roster: RosterSlot[] = [];
+          for (const slotId of ALL_PLAYER_SLOTS) {
+            const s = room.slots[slotId];
+            if (!s) continue;
+            roster.push({
+              id: s.slot,
+              type: s.type,
+              name: s.name,
+              colorHex: s.colorHex,
+              difficulty: s.difficulty,
+            });
+          }
+          engine.configureAndStart({
+            mode: room.mode,
+            mapId: room.mapId,
+            worldSeed: room.worldSeed,
+            matchDurationSec: room.matchDurationSec,
+            themeId: latest.themeId,
+            graphics: latest.graphics,
+            roster,
+            multiplayer: {
+              roomCode: room.code,
+              localSlot: slot,
+            },
+          });
+          engine.attachMultiplayer(networkClient, slot);
+          if (delta) {
+            engine.applyServerStateDelta(delta);
+          }
+        });
+      } else {
+        engine.detachMultiplayer();
+        engine.configureAndStart({
+          mode: latest.mode,
+          mapId: latest.mapId,
+          worldSeed: latest.worldSeed,
+          matchDurationSec: latest.matchDurationSec,
+          themeId: latest.themeId,
+          graphics: latest.graphics,
+          roster: latest.roster,
+        });
+      }
+    }
+
+    if (isMpQuery) {
+      unsubscribeNet = networkClient.subscribeEvents((evt) => {
+        if (evt.type === 'STATE_DELTA') {
+          engine.applyServerStateDelta(evt.delta);
+        } else if (evt.type === 'MATCH_ENDED') {
+          if (evt.delta) {
+            engine.applyServerStateDelta(evt.delta);
+          }
+        } else if (evt.type === 'ROOM_CLOSED') {
+          engine.detachMultiplayer();
+          engine.detachCanvas();
+          router.push('/');
+        }
       });
     }
 
@@ -162,9 +258,12 @@ export function WarTableClient() {
     }
 
     return () => {
+      cancelled = true;
+      unsubscribeNet?.();
+      engine.detachMultiplayer();
       engine.detachCanvas();
     };
-  }, [engine, handleMatchComplete]);
+  }, [engine, handleMatchComplete, router]);
 
   useEffect(() => {
     engine.setTheme(session.config.themeId);
@@ -459,6 +558,7 @@ export function WarTableClient() {
     artilleryArmed ||
     snapshot.repairArmed ||
     snapshot.airportPlacementArmed ||
+    snapshot.activeBuildStructure !== null ||
     snapshot.aimingAircraftId !== null ||
     snapshot.selectedLine !== null;
 
@@ -479,10 +579,7 @@ export function WarTableClient() {
           <button
             type="button"
             aria-label="Return to Lobby"
-            onClick={() => {
-              engine.detachCanvas();
-              router.push('/');
-            }}
+            onClick={handleReturnToLobby}
             className="sd-chamfer-sm flex h-9 w-9 shrink-0 items-center justify-center border"
             style={{
               backgroundColor: 'var(--sd-surface-alt)',
@@ -545,6 +642,37 @@ export function WarTableClient() {
             <span>{countdownText}</span>
           </div>
 
+          {snapshot.isMultiplayer && (
+            <div
+              data-testid="mp-mobile-ping"
+              className="sd-chamfer-sm sd-mono flex h-8 items-center gap-1 border px-1.5 text-[10.5px] font-bold tabular-nums whitespace-nowrap"
+              style={{
+                backgroundColor: 'var(--sd-bg)',
+                borderColor:
+                  netSnapshot.connectionStatus === 'connected'
+                    ? 'var(--sd-success)'
+                    : 'var(--sd-danger)',
+                color:
+                  netSnapshot.connectionStatus === 'connected'
+                    ? 'var(--sd-success)'
+                    : 'var(--sd-danger)',
+              }}
+            >
+              {netSnapshot.connectionStatus === 'connected' ? (
+                <Wifi className="h-3 w-3 shrink-0" />
+              ) : (
+                <WifiOff className="h-3 w-3 shrink-0" />
+              )}
+              <span>
+                {netSnapshot.connectionStatus === 'connected'
+                  ? netSnapshot.pingMs !== null
+                    ? `${netSnapshot.pingMs}ms`
+                    : 'LIVE'
+                  : 'OFF'}
+              </span>
+            </div>
+          )}
+
           {snapshot.mode === 'tactical' && (
             <span
               className="sd-mono text-xs font-bold tabular-nums whitespace-nowrap"
@@ -576,32 +704,36 @@ export function WarTableClient() {
           >
             {session.config.muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
           </button>
-          <button
-            type="button"
-            aria-label="Restart match"
-            onClick={() => engine.restartMatch()}
-            className="sd-chamfer-sm flex h-9 w-9 items-center justify-center border"
-            style={{
-              backgroundColor: 'var(--sd-surface-alt)',
-              borderColor: 'var(--sd-border)',
-              color: 'var(--sd-text)',
-            }}
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label={snapshot.phase === 'paused' ? 'Resume match' : 'Pause match'}
-            onClick={() => engine.togglePause()}
-            className="sd-chamfer-sm flex h-9 w-9 items-center justify-center border"
-            style={{
-              backgroundColor: 'var(--sd-surface-alt)',
-              borderColor: 'var(--sd-border)',
-              color: 'var(--sd-text)',
-            }}
-          >
-            {snapshot.phase === 'paused' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-          </button>
+          {!snapshot.isMultiplayer && (
+            <>
+              <button
+                type="button"
+                aria-label="Restart match"
+                onClick={() => engine.restartMatch()}
+                className="sd-chamfer-sm flex h-9 w-9 items-center justify-center border"
+                style={{
+                  backgroundColor: 'var(--sd-surface-alt)',
+                  borderColor: 'var(--sd-border)',
+                  color: 'var(--sd-text)',
+                }}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label={snapshot.phase === 'paused' ? 'Resume match' : 'Pause match'}
+                onClick={() => engine.togglePause()}
+                className="sd-chamfer-sm flex h-9 w-9 items-center justify-center border"
+                style={{
+                  backgroundColor: 'var(--sd-surface-alt)',
+                  borderColor: 'var(--sd-border)',
+                  color: 'var(--sd-text)',
+                }}
+              >
+                {snapshot.phase === 'paused' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              </button>
+            </>
+          )}
         </div>
       </header>
 
@@ -734,40 +866,44 @@ export function WarTableClient() {
               >
                 {session.config.muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
               </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label="Restart match"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  engine.restartMatch();
-                }}
-                className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
-                style={{
-                  backgroundColor: 'var(--sd-surface-alt)',
-                  borderColor: 'var(--sd-border)',
-                  color: 'var(--sd-text)',
-                }}
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label={snapshot.phase === 'paused' ? 'Resume match' : 'Pause match'}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  engine.togglePause();
-                }}
-                className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
-                style={{
-                  backgroundColor: 'var(--sd-surface-alt)',
-                  borderColor: 'var(--sd-border)',
-                  color: 'var(--sd-text)',
-                }}
-              >
-                {snapshot.phase === 'paused' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-              </button>
+              {!snapshot.isMultiplayer && (
+                <>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label="Restart match"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      engine.restartMatch();
+                    }}
+                    className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
+                    style={{
+                      backgroundColor: 'var(--sd-surface-alt)',
+                      borderColor: 'var(--sd-border)',
+                      color: 'var(--sd-text)',
+                    }}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={snapshot.phase === 'paused' ? 'Resume match' : 'Pause match'}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      engine.togglePause();
+                    }}
+                    className="sd-chamfer-sm flex h-8 w-8 items-center justify-center border hover:opacity-80"
+                    style={{
+                      backgroundColor: 'var(--sd-surface-alt)',
+                      borderColor: 'var(--sd-border)',
+                      color: 'var(--sd-text)',
+                    }}
+                  >
+                    {snapshot.phase === 'paused' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -1046,12 +1182,91 @@ export function WarTableClient() {
                 </button>
               </div>
 
-              {/* Air Wing & Airports (gated by enableAirportsAndJets) */}
-              {snapshot.airportsAndJetsEnabled && (
+              {/* Combined-Arms Structures Grid */}
+              <div
+                className="mt-0.5 flex flex-col gap-1 border-t pt-1.5"
+                style={{ borderColor: 'var(--sd-border)' }}
+                aria-label="Combined arms structures"
+                data-testid="structures-section"
+              >
+                <div className="flex items-center justify-between text-[10.5px]">
+                  <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
+                    Build · 10×
+                  </span>
+                  <span className="sd-mono tabular-nums" style={{ color: 'var(--sd-text-muted)' }}>
+                    {snapshot.playerAaTurretCount} AA · {snapshot.playerBarracksCount} BAR · {snapshot.playerNavalYardCount} NAV
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {STRUCTURE_LIST.filter(
+                    (st) => st.id !== 'airport' || snapshot.airportsAndJetsEnabled,
+                  ).map((st) => {
+                    const cost = snapshot.buildStructureCosts[st.id] ?? snapshot.airportCost;
+                    const armed =
+                      st.id === 'airport'
+                        ? snapshot.airportPlacementArmed
+                        : snapshot.activeBuildStructure === st.id;
+                    const canAfford = snapshot.requisition >= cost;
+                    const StructIcon =
+                      st.id === 'airport'
+                        ? Plane
+                        : st.id === 'barracks'
+                          ? Building2
+                          : st.id === 'naval-yard'
+                            ? Anchor
+                            : Shield;
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        data-testid={`build-structure-${st.id}`}
+                        title={st.description}
+                        disabled={!canAfford && !armed}
+                        onClick={() => {
+                          const wasArmed = armed;
+                          engine.toggleStructurePlacement(st.id as BuildableStructureId);
+                          if (!wasArmed) setMobileDockOpen(false);
+                        }}
+                        className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-1.5 border px-2 py-1 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0"
+                        style={{
+                          backgroundColor: armed
+                            ? st.accentHex
+                            : canAfford
+                              ? 'var(--sd-surface-alt)'
+                              : 'var(--sd-bg)',
+                          borderColor: armed
+                            ? st.accentHex
+                            : canAfford
+                              ? st.accentHex
+                              : 'var(--sd-border)',
+                          color: armed ? '#0B0F17' : 'var(--sd-text)',
+                        }}
+                      >
+                        <span className="flex min-w-0 items-center gap-1">
+                          <StructIcon className="h-3.5 w-3.5 shrink-0" style={{ color: armed ? '#0B0F17' : st.accentHex }} />
+                          <span className="truncate text-[10.5px] font-bold uppercase">
+                            {armed ? 'Pick' : st.shortCode}
+                            {st.requiresCoastline && !armed ? ' ~' : ''}
+                          </span>
+                        </span>
+                        <span
+                          className="sd-mono shrink-0 text-[10px] font-bold tabular-nums"
+                          style={{ color: armed ? '#0B0F17' : st.accentHex }}
+                        >
+                          {cost}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Air Wing Jets (when enabled & at least one airbase built) */}
+              {snapshot.airportsAndJetsEnabled && snapshot.playerAirportCount > 0 && (
                 <div
-                  className="mt-0.5 flex flex-col gap-1 border-t pt-1.5"
+                  className="flex flex-col gap-1 border-t pt-1.5"
                   style={{ borderColor: 'var(--sd-border)' }}
-                  aria-label="Air wing and airports"
+                  aria-label="Air wing"
                   data-testid="air-wing-section"
                 >
                   <div className="flex items-center justify-between text-[10.5px]">
@@ -1062,123 +1277,174 @@ export function WarTableClient() {
                       className="sd-mono tabular-nums"
                       style={{
                         color:
-                          snapshot.playerAirportCount > 0 &&
                           snapshot.playerHangarUsed >= snapshot.playerHangarCap
                             ? 'var(--sd-warning)'
                             : 'var(--sd-text-muted)',
                       }}
                       data-testid="hangar-capacity"
                     >
-                      {snapshot.playerAirportCount > 0
-                        ? `${snapshot.playerHangarUsed}/${snapshot.playerHangarCap}`
-                        : '0 Bases'}
+                      {snapshot.playerHangarUsed}/{snapshot.playerHangarCap}
                       {snapshot.activeEnemyJetCount > 0 ? ` · ${snapshot.activeEnemyJetCount} Hostile` : ''}
                     </span>
                   </div>
-
-                  <button
-                    type="button"
-                    data-testid="build-airport-btn"
-                    title={`Build 4-pad Airbase in a captured sector (max ${snapshot.maxJetsPerAirport} jets/base) [B]`}
-                    disabled={!snapshot.canBuildAirport && !snapshot.airportPlacementArmed}
-                    onClick={() => {
-                      const wasArmed = snapshot.airportPlacementArmed;
-                      engine.toggleAirportPlacement();
-                      if (!wasArmed) setMobileDockOpen(false);
-                    }}
-                    className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-2 border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0"
-                    style={{
-                      backgroundColor: snapshot.airportPlacementArmed
-                        ? 'var(--sd-accent)'
-                        : snapshot.canBuildAirport
-                          ? 'var(--sd-surface-alt)'
-                          : 'var(--sd-bg)',
-                      borderColor: snapshot.airportPlacementArmed
-                        ? 'var(--sd-accent)'
-                        : snapshot.canBuildAirport
-                          ? 'var(--sd-accent-border)'
-                          : 'var(--sd-border)',
-                      color: snapshot.airportPlacementArmed ? 'var(--sd-accent-text)' : 'var(--sd-text)',
-                    }}
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <Plane className="h-3.5 w-3.5 shrink-0" />
-                      <span className="text-[11px] font-bold uppercase">
-                        {snapshot.airportPlacementArmed ? 'Pick Sector' : 'Airbase'}
-                      </span>
-                    </span>
-                    <span
-                      className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
-                      style={{
-                        color: snapshot.airportPlacementArmed
-                          ? 'var(--sd-accent-text)'
-                          : 'var(--sd-accent)',
-                      }}
-                    >
-                      {snapshot.airportCost}
-                    </span>
-                  </button>
-
-                  {snapshot.playerAirportCount > 0 && (
-                    <div className="flex flex-col gap-1" data-testid="aircraft-roster">
-                      {snapshot.aircraft.map((jet) => (
-                        <div key={jet.id} className="flex items-stretch gap-1">
-                          <button
-                            type="button"
-                            data-testid={`deploy-${jet.id}`}
-                            title={`${jet.name} (${jet.roleLabel}) [${jet.hotkey}] — ${jet.description}`}
-                            disabled={!jet.canDeploy}
-                            onClick={() => engine.deployAircraft(jet.id, snapshot.activeHumanFactionId)}
-                            className="sd-chamfer-sm flex min-h-[40px] min-w-0 flex-1 items-center justify-between gap-2 border px-2 py-1 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0"
-                            style={{
-                              backgroundColor: jet.canDeploy ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
-                              borderColor: jet.canDeploy ? jet.accentHex : 'var(--sd-border)',
-                              color: 'var(--sd-text)',
-                            }}
-                          >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <Plane className="h-3 w-3 shrink-0" style={{ color: jet.accentHex }} />
-                              <span className="truncate text-[11px] font-bold">
-                                {jet.shortCode} · {jet.roleLabel}
+                  <div className="flex flex-col gap-1" data-testid="aircraft-roster">
+                    {snapshot.aircraft.map((jet) => (
+                      <div key={jet.id} className="flex items-stretch gap-1">
+                        <button
+                          type="button"
+                          data-testid={`deploy-${jet.id}`}
+                          title={`${jet.name} (${jet.roleLabel}) [${jet.hotkey}] — ${jet.description}`}
+                          disabled={!jet.canDeploy}
+                          onClick={() => engine.deployAircraft(jet.id, snapshot.activeHumanFactionId)}
+                          className="sd-chamfer-sm flex min-h-[40px] min-w-0 flex-1 items-center justify-between gap-2 border px-2 py-1 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0"
+                          style={{
+                            backgroundColor: jet.canDeploy ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
+                            borderColor: jet.canDeploy ? jet.accentHex : 'var(--sd-border)',
+                            color: 'var(--sd-text)',
+                          }}
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <Plane className="h-3 w-3 shrink-0" style={{ color: jet.accentHex }} />
+                            <span className="truncate text-[11px] font-bold">
+                              {jet.shortCode} · {jet.roleLabel}
+                            </span>
+                            {jet.activeCount > 0 && (
+                              <span className="sd-mono text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
+                                ×{jet.activeCount}
                               </span>
-                              {jet.activeCount > 0 && (
-                                <span className="sd-mono text-[10px]" style={{ color: 'var(--sd-text-muted)' }}>
-                                  ×{jet.activeCount}
-                                </span>
-                              )}
-                            </span>
-                            <span
-                              className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
-                              style={{ color: jet.accentHex }}
-                            >
-                              {jet.cost}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`aim-${jet.id}`}
-                            aria-label={`Direct ${jet.name} target`}
-                            aria-pressed={jet.isAiming}
-                            disabled={!jet.canDeploy && !jet.isAiming}
-                            onClick={() => {
-                              const wasAiming = jet.isAiming;
-                              engine.toggleAircraftAim(jet.id);
-                              if (!wasAiming) setMobileDockOpen(false);
-                            }}
-                            className="sd-chamfer-sm flex w-10 shrink-0 items-center justify-center border transition-colors disabled:cursor-not-allowed disabled:opacity-40 lg:w-7"
-                            style={{
-                              backgroundColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-bg)',
-                              borderColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-border)',
-                              color: jet.isAiming ? '#FFFFFF' : jet.accentHex,
-                            }}
-                            title={`Assign ${jet.shortCode} strike target`}
+                            )}
+                          </span>
+                          <span
+                            className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums"
+                            style={{ color: jet.accentHex }}
                           >
-                            <Crosshair className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                            {jet.cost}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`aim-${jet.id}`}
+                          aria-label={`Direct ${jet.name} target`}
+                          aria-pressed={jet.isAiming}
+                          disabled={!jet.canDeploy && !jet.isAiming}
+                          onClick={() => {
+                            const wasAiming = jet.isAiming;
+                            engine.toggleAircraftAim(jet.id);
+                            if (!wasAiming) setMobileDockOpen(false);
+                          }}
+                          className="sd-chamfer-sm flex w-10 shrink-0 items-center justify-center border transition-colors disabled:cursor-not-allowed disabled:opacity-40 lg:w-7"
+                          style={{
+                            backgroundColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-bg)',
+                            borderColor: jet.isAiming ? 'var(--sd-danger)' : 'var(--sd-border)',
+                            color: jet.isAiming ? '#FFFFFF' : jet.accentHex,
+                          }}
+                          title={`Assign ${jet.shortCode} strike target`}
+                        >
+                          <Crosshair className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Ground Infantry Squads */}
+              {snapshot.playerBarracksCount > 0 && (
+                <div
+                  className="flex flex-col gap-1 border-t pt-1.5"
+                  style={{ borderColor: 'var(--sd-border)' }}
+                  aria-label="Ground units"
+                  data-testid="ground-units-section"
+                >
+                  <div className="flex items-center justify-between text-[10.5px]">
+                    <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
+                      Ground
+                    </span>
+                    <span className="sd-mono tabular-nums" style={{ color: 'var(--sd-text-muted)' }}>
+                      {snapshot.playerSquadCount}/{snapshot.playerSquadCap}
+                    </span>
+                  </div>
+                  {GROUND_UNIT_LIST.map((unit) => {
+                    const canTrain =
+                      snapshot.requisition >= unit.cost &&
+                      snapshot.playerSquadCount < snapshot.playerSquadCap;
+                    return (
+                      <button
+                        key={unit.id}
+                        type="button"
+                        data-testid={`produce-ground-${unit.id}`}
+                        title={unit.description}
+                        disabled={!canTrain}
+                        onClick={() => engine.produceGroundUnit(unit.id)}
+                        className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-2 border px-2 py-1 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0"
+                        style={{
+                          backgroundColor: canTrain ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
+                          borderColor: canTrain ? unit.accentHex : 'var(--sd-border)',
+                          color: 'var(--sd-text)',
+                        }}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <Footprints className="h-3 w-3 shrink-0" style={{ color: unit.accentHex }} />
+                          <span className="truncate text-[11px] font-bold">
+                            {unit.shortCode} · 10-Dot
+                          </span>
+                        </span>
+                        <span className="sd-mono shrink-0 text-[10.5px] font-bold tabular-nums" style={{ color: unit.accentHex }}>
+                          {unit.cost}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Navy Fleet */}
+              {snapshot.playerNavalYardCount > 0 && (
+                <div
+                  className="flex flex-col gap-1 border-t pt-1.5"
+                  style={{ borderColor: 'var(--sd-border)' }}
+                  aria-label="Naval fleet"
+                  data-testid="naval-units-section"
+                >
+                  <div className="flex items-center justify-between text-[10.5px]">
+                    <span className="sd-mono font-semibold uppercase" style={{ color: 'var(--sd-text-muted)' }}>
+                      Navy Fleet
+                    </span>
+                    <span className="sd-mono tabular-nums" style={{ color: 'var(--sd-text-muted)' }}>
+                      {snapshot.playerShipCount}/{snapshot.playerShipCap}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {NAVAL_UNIT_LIST.map((ship) => {
+                      const canLaunch =
+                        snapshot.requisition >= ship.cost &&
+                        snapshot.playerShipCount < snapshot.playerShipCap;
+                      return (
+                        <button
+                          key={ship.id}
+                          type="button"
+                          data-testid={`produce-naval-${ship.id}`}
+                          title={`${ship.name} — ${ship.description}`}
+                          disabled={!canLaunch}
+                          onClick={() => engine.produceNavalUnit(ship.id)}
+                          className="sd-chamfer-sm flex min-h-[44px] items-center justify-between gap-1 border px-2 py-1 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap lg:min-h-0"
+                          style={{
+                            backgroundColor: canLaunch ? 'var(--sd-surface-alt)' : 'var(--sd-bg)',
+                            borderColor: canLaunch ? ship.accentHex : 'var(--sd-border)',
+                            color: 'var(--sd-text)',
+                          }}
+                        >
+                          <span className="flex min-w-0 items-center gap-1">
+                            <Ship className="h-3 w-3 shrink-0" style={{ color: ship.accentHex }} />
+                            <span className="truncate text-[10.5px] font-bold">{ship.shortCode}</span>
+                          </span>
+                          <span className="sd-mono shrink-0 text-[10px] font-bold tabular-nums" style={{ color: ship.accentHex }}>
+                            {ship.cost}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 
@@ -1355,10 +1621,7 @@ export function WarTableClient() {
             data-testid="home-btn"
             aria-label="Return to Lobby"
             title="Return to Lobby"
-            onClick={() => {
-              engine.detachCanvas();
-              router.push('/');
-            }}
+            onClick={handleReturnToLobby}
             className="sd-chamfer-sm flex h-9 w-9 shrink-0 items-center justify-center border transition-colors hover:opacity-90"
             style={{
               backgroundColor: 'var(--sd-surface-alt)',
@@ -1446,6 +1709,38 @@ export function WarTableClient() {
               </button>
             );
           })}
+
+          {snapshot.isMultiplayer && (
+            <div
+              data-testid="mp-connection-badge"
+              title={`Room ${snapshot.mpRoomCode ?? ''} · Server 10Hz`}
+              className="sd-chamfer-sm sd-mono flex h-9 shrink-0 items-center gap-1.5 border px-2.5 text-xs font-bold tabular-nums whitespace-nowrap"
+              style={{
+                backgroundColor: 'var(--sd-bg)',
+                borderColor:
+                  netSnapshot.connectionStatus === 'connected'
+                    ? 'var(--sd-success)'
+                    : 'var(--sd-danger)',
+                color:
+                  netSnapshot.connectionStatus === 'connected'
+                    ? 'var(--sd-success)'
+                    : 'var(--sd-danger)',
+              }}
+            >
+              {netSnapshot.connectionStatus === 'connected' ? (
+                <Wifi className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <WifiOff className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>
+                {netSnapshot.connectionStatus === 'connected'
+                  ? netSnapshot.pingMs !== null
+                    ? `${netSnapshot.pingMs}ms`
+                    : 'LIVE'
+                  : 'RECONNECTING'}
+              </span>
+            </div>
+          )}
 
           <div
             data-testid="match-timer"
@@ -1538,7 +1833,9 @@ export function WarTableClient() {
                 artilleryArmed ||
                 snapshot.repairArmed ||
                 snapshot.aimingAircraftId ||
-                snapshot.airportPlacementArmed
+                snapshot.airportPlacementArmed ||
+                snapshot.activeBuildStructure !== null ||
+                snapshot.selectedUnit !== null
                   ? 'crosshair'
                   : snapshot.selectedLine !== null
                     ? 'none'
@@ -1640,11 +1937,16 @@ export function WarTableClient() {
                   ? 'ARTILLERY · Tap enemy sector'
                   : snapshot.repairArmed
                     ? 'REPAIR · Tap friendly sector'
-                    : snapshot.airportPlacementArmed
-                      ? 'AIRBASE · Tap friendly sector'
-                      : snapshot.aimingAircraftId
-                        ? `${snapshot.aimingAircraftId.toUpperCase()} · Tap target`
-                        : `${sel?.code ?? 'SECTOR'} · Drag or tap border`}
+                    : snapshot.activeBuildStructure
+                      ? (() => {
+                          const meta = getStructureMeta(snapshot.activeBuildStructure);
+                          return `${meta.shortCode} · Tap ${meta.requiresCoastline ? 'COASTAL ' : ''}sector`;
+                        })()
+                      : snapshot.airportPlacementArmed
+                        ? 'AIRBASE · Tap friendly sector'
+                        : snapshot.aimingAircraftId
+                          ? `${snapshot.aimingAircraftId.toUpperCase()} · Tap target`
+                          : `${sel?.code ?? 'SECTOR'} · Drag or tap border`}
               </span>
               <button
                 type="button"
@@ -1654,6 +1956,40 @@ export function WarTableClient() {
                 style={{
                   borderColor: 'currentColor',
                   color: 'currentColor',
+                }}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Selected Ground/Naval Unit Command Pill */}
+          {!hasArmedMode && snapshot.selectedUnit && (
+            <div
+              data-testid="selected-unit-banner"
+              className="sd-chamfer-sm sd-mono absolute top-2.5 left-1/2 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 border px-3 py-1 text-xs font-bold whitespace-nowrap lg:top-3"
+              style={{
+                backgroundColor: 'var(--sd-surface)',
+                borderColor: 'var(--sd-accent)',
+                color: 'var(--sd-text)',
+              }}
+            >
+              <span style={{ color: 'var(--sd-accent)' }}>
+                {snapshot.selectedUnitLabel ?? snapshot.selectedUnit.kind.toUpperCase()}
+              </span>
+              {snapshot.selectedUnitDetail && (
+                <span className="truncate text-[11px]" style={{ color: 'var(--sd-text-muted)' }}>
+                  · {snapshot.selectedUnitDetail}
+                </span>
+              )}
+              <button
+                type="button"
+                aria-label="Deselect unit"
+                onClick={() => engine.selectUnit(null)}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border hover:opacity-80"
+                style={{
+                  borderColor: 'var(--sd-border-strong)',
+                  color: 'var(--sd-text-muted)',
                 }}
               >
                 <X className="h-3.5 w-3.5" />

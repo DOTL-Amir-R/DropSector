@@ -1,3 +1,10 @@
+import {
+  BASE_SECTOR_INCOME_PER_SEC,
+  ECONOMY_RATIOS,
+  MATCH_DURATION_OPTIONS,
+  computeEconomyCost,
+} from './economyConfig';
+
 export type GameModeId = 'classic' | 'tactical';
 export type DifficultyId = 'easy' | 'medium' | 'hard';
 export type AccuracyTier = 'perfect' | 'good' | 'miss';
@@ -104,9 +111,9 @@ export interface GameConfig {
 }
 
 export const GAME_CONFIG: GameConfig = {
-  matchDurationSec: 300,
+  matchDurationSec: MATCH_DURATION_OPTIONS[0],
   features: {
-    enableAirportsAndJets: false,
+    enableAirportsAndJets: true,
   },
   input: {
     dragThresholdPx: 6,
@@ -126,7 +133,7 @@ export const GAME_CONFIG: GameConfig = {
         label: 'PERFECT!',
         minAccuracy: 90,
         points: 80,
-        requisitionReward: 14,
+        requisitionReward: 4,
         breaksStreak: false,
         locksSlot: false,
       },
@@ -135,7 +142,7 @@ export const GAME_CONFIG: GameConfig = {
         label: 'GOOD',
         minAccuracy: 70,
         points: 50,
-        requisitionReward: 8,
+        requisitionReward: 2,
         breaksStreak: false,
         locksSlot: false,
       },
@@ -156,12 +163,13 @@ export const GAME_CONFIG: GameConfig = {
     buildingCaptureBonus: 140,
   },
   tactical: {
-    startingRequisition: 60,
-    passiveRequisitionPerSec: 3,
-    passiveRequisitionPerSubSectorPerSec: 3.5,
-    maxRequisition: 500,
-    subSectorCaptureRequisition: 75,
-    perfectCaptureRequisitionBonus: 20,
+    startingRequisition: computeEconomyCost(ECONOMY_RATIOS.startingRequisitionSec),
+    passiveRequisitionPerSec: BASE_SECTOR_INCOME_PER_SEC * ECONOMY_RATIOS.basePassiveIncomeFactor,
+    passiveRequisitionPerSubSectorPerSec:
+      BASE_SECTOR_INCOME_PER_SEC * ECONOMY_RATIOS.perSubSectorIncomeFactor,
+    maxRequisition: computeEconomyCost(ECONOMY_RATIOS.maxRequisitionSec),
+    subSectorCaptureRequisition: computeEconomyCost(ECONOMY_RATIOS.subSectorCaptureBurstSec),
+    perfectCaptureRequisitionBonus: computeEconomyCost(ECONOMY_RATIOS.perfectCaptureBonusSec),
     perfectCaptureMinStreak: 2,
   },
   airWing: {
