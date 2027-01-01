@@ -161,19 +161,23 @@ export class NetworkClient {
   }
 
   public subscribe = (listener: () => void): (() => void) => {
-    this.ensureClientId();
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   };
 
-  public getSnapshot = (): NetworkSnapshot => {
-    this.ensureClientId();
-    return this.snapshot;
-  };
+  public getSnapshot = (): NetworkSnapshot => this.snapshot;
 
   public getServerSnapshot = (): NetworkSnapshot => SERVER_SNAPSHOT;
+
+  public hydrate(): void {
+    const prev = this.snapshot.clientId;
+    const next = this.ensureClientId();
+    if (next !== prev) {
+      this.emitSnapshot();
+    }
+  }
 
   public subscribeEvents(listener: (evt: NetworkGameEvent) => void): () => void {
     this.eventListeners.add(listener);
@@ -557,6 +561,7 @@ export class NetworkClient {
     roomName: string;
     isPrivate: boolean;
     password?: string;
+    gameType?: 'sector_drop' | 'hell_command';
     mode: GameModeId;
     mapId: string;
     worldSeed: number;
@@ -647,6 +652,7 @@ export class NetworkClient {
     colorHex?: string;
     ready?: boolean;
     difficulty?: DifficultyId;
+    gameType?: 'sector_drop' | 'hell_command';
     mode?: GameModeId;
     mapId?: string;
     worldSeed?: number;
@@ -694,6 +700,7 @@ export class NetworkClient {
         action: 'LAUNCH_MATCH',
         code: room.code,
         slot,
+        gameType: room.gameType,
         mode: room.mode,
         mapId: room.mapId,
         matchDurationSec: room.matchDurationSec,

@@ -1,5 +1,5 @@
-import { LobbyClient } from '@/src/components/LobbyClient';
+import { MainMenuClient } from '@/src/components/MainMenuClient';
 
 export default function HomePage() {
-  return <LobbyClient />;
+  return <MainMenuClient />;
 }

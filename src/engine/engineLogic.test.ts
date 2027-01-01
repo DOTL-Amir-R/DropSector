@@ -62,6 +62,20 @@ import {
 } from '../../backend/persistence/RoomRepository';
 import { SqliteRoomRepository } from '../../backend/persistence/SqliteRoomRepository';
 import type { SectorRoomState } from '../../backend/types';
+import { closeDb, getDb, runInTransaction } from '../../lib/server/db';
+import {
+  createSession,
+  generateRecoveryCode,
+  hashPassword,
+  hashRecoveryLookup,
+  hashSessionToken,
+  normalizeRecoveryCode,
+  revokeSessionToken,
+  validateOptionalEmail,
+  validatePassword,
+  validateUsername,
+  verifyPassword,
+} from '../../lib/server/auth';
 
 function makeTestConfig(seed = 408219, features?: MatchConfig['features']): MatchConfig {
   return {
@@ -2315,6 +2329,116 @@ test('buildVoxelTerrainTilePlacements clips inside island polygons and samples a
       (ENVIRONMENT_CONFIG.terrainIds as readonly string[]).includes(id),
       `Unexpected terrain tile id: ${id}`,
     );
+  }
+});
+
+test('Unified SQLite getDb + auth helpers + RoomManagerService gameType persist cleanly across users, friends, invites, matches, and rooms', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sectordrop-unified-'));
+  const dbPath = path.join(tempDir, 'sectordrop.db');
+  const prevEnv = process.env.SQLITE_DB_PATH;
+  process.env.SQLITE_DB_PATH = dbPath;
+
+  try {
+    closeDb();
+    const db = getDb();
+
+    // Validate auth helpers
+    assert.equal(validateUsername('Vanguard_01').ok, true);
+    assert.equal(validateUsername('x').ok, false);
+    assert.equal(validatePassword('secret99').ok, true);
+    assert.equal(validatePassword('123').ok, false);
+    assert.equal(validateOptionalEmail('').ok, true);
+    assert.equal(validateOptionalEmail('alpha@wallet.local').ok, false);
+    assert.equal(validateOptionalEmail('cmd@sector.io').ok, true);
+
+    const pwHash = hashPassword('hunter2pass');
+    assert.equal(verifyPassword('hunter2pass', pwHash), true);
+    assert.equal(verifyPassword('wrongpass', pwHash), false);
+
+    const recovery = generateRecoveryCode();
+    const norm = normalizeRecoveryCode(recovery.toLowerCase());
+    assert.equal(norm.ok, true);
+    if (!norm.ok) throw new Error('Expected valid recovery code');
+    const lookupHash = hashRecoveryLookup(norm.normalized);
+    const recoveryHash = hashPassword(norm.normalized);
+    assert.equal(verifyPassword(norm.normalized, recoveryHash), true);
+
+    const now = Date.now();
+    runInTransaction((tx) => {
+      tx.prepare(
+        `INSERT INTO users (id, email, email_lower, username, username_lower, password_hash, recovery_code_hash, recovery_lookup_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run('usr_1', 'usr_1@wallet.local', 'usr_1@wallet.local', 'AlphaOne', 'alphaone', pwHash, recoveryHash, lookupHash, now);
+
+      tx.prepare(
+        `INSERT INTO users (id, email, email_lower, username, username_lower, password_hash, recovery_code_hash, recovery_lookup_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run('usr_2', 'usr_2@wallet.local', 'usr_2@wallet.local', 'BravoTwo', 'bravotwo', pwHash, recoveryHash, 'lookup_2', now);
+
+      tx.prepare(
+        `INSERT INTO friendships (id, user_low_id, user_high_id, requester_id, status, created_at, updated_at)
+         VALUES ('fr_1', 'usr_1', 'usr_2', 'usr_1', 'accepted', ?, ?)`
+      ).run(now, now);
+
+      tx.prepare(
+        `INSERT INTO room_invites (id, sender_id, recipient_id, room_code, multiplayer_type, map_name, status, created_at, expires_at)
+         VALUES ('inv_1', 'usr_1', 'usr_2', 'HC777', 'hell_command', 'Hell Command Sector', 'pending', ?, ?)`
+      ).run(now, now + 600_000);
+
+      tx.prepare(
+        `INSERT INTO matches (id, recorded_by_user_id, map_id, map_name, mode, duration_sec, result, winner_team, player_faction, enemy_faction, is_multiplayer, has_replay, started_at, ended_at)
+         VALUES ('m_1', 'usr_1', 'balanced-theatre', 'Balanced Theatre', 'sector_drop_tactical', 240, 'victory', 'AlphaOne', 'AlphaOne', 'IRON-2', 1, 0, ?, ?)`
+      ).run(now - 240_000, now);
+
+      tx.prepare(
+        `INSERT INTO match_participants (id, match_id, user_id, slot_id, display_name, is_ai, faction, team, color, result, units_eliminated, buildings_constructed, squads_lost, supply_earned)
+         VALUES ('mp_1', 'm_1', 'usr_1', 'slot-1', 'AlphaOne', 0, 'AlphaOne', 'player', '#FACC15', 'victory', 4, 3, 0, 1250)`
+      ).run();
+    });
+
+    const session = createSession('usr_1');
+    const sessionRow = db
+      .prepare('SELECT user_id FROM sessions WHERE token_hash = ?')
+      .get(hashSessionToken(session.token)) as { user_id?: string } | undefined;
+    assert.equal(sessionRow?.user_id, 'usr_1');
+    revokeSessionToken(session.token);
+    const revokedRow = db
+      .prepare('SELECT user_id FROM sessions WHERE token_hash = ?')
+      .get(hashSessionToken(session.token));
+    assert.equal(revokedRow, undefined);
+
+    // Verify SqliteRoomRepository shares the unified DB when constructed with default path
+    const sharedRepo = new SqliteRoomRepository();
+    const roomMgr = new RoomManagerService(sharedRepo, { enableAuthoritativeSimulation: false });
+    const createRes = await roomMgr.dispatchAction({
+      action: 'CREATE_ROOM',
+      hostName: 'AlphaOne',
+      colorHex: '#FACC15',
+      roomName: 'HELL OPS',
+      isPrivate: false,
+      gameType: 'hell_command',
+      mode: 'tactical',
+      mapId: 'balanced-theatre',
+      worldSeed: 123456,
+      matchDurationSec: 600,
+      clientId: 'cli-alpha',
+    });
+    assert.equal(createRes.body.ok, true);
+    assert.equal(createRes.body.room?.gameType, 'hell_command');
+
+    const persistedRoom = await sharedRepo.getRoom(createRes.body.code!);
+    assert.equal(persistedRoom?.gameType, 'hell_command');
+
+    roomMgr.dispose();
+    closeDb();
+  } finally {
+    closeDb();
+    if (prevEnv === undefined) {
+      delete process.env.SQLITE_DB_PATH;
+    } else {
+      process.env.SQLITE_DB_PATH = prevEnv;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
 

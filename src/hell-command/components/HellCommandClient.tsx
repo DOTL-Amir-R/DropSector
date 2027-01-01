@@ -19,6 +19,8 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { authClient } from '@/lib/client/authClient';
+import { networkClient } from '@/src/engine/NetworkClient';
 import { HellCommandEngine } from '../engine/HellCommandEngine';
 import { CommandSidebar } from './CommandSidebar';
 import { sessionStore } from '@/src/store/sessionStore';
@@ -84,6 +86,60 @@ export function HellCommandClient() {
     }
   }, [engine, graphicsMode]);
 
+  const net = useSyncExternalStore(
+    networkClient.subscribe,
+    networkClient.getSnapshot,
+    networkClient.getServerSnapshot,
+  );
+  const auth = useSyncExternalStore(
+    authClient.subscribe,
+    authClient.getSnapshot,
+    authClient.getServerSnapshot,
+  );
+
+  const summarySignature = snapshot.summary
+    ? `hc:${snapshot.seed}:${snapshot.summary.result}:${snapshot.summary.durationSec.toFixed(2)}:${snapshot.summary.objectivesCompleted}`
+    : '';
+
+  useEffect(() => {
+    const isMpQuery =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('mp') === '1';
+    if (!isMpQuery) return;
+    void networkClient.restoreActiveRoomIfNeeded();
+  }, []);
+
+  useEffect(() => {
+    if (!snapshot.summary || !auth.user || !summarySignature) return;
+    if (snapshot.phase !== 'victory' && snapshot.phase !== 'defeat') return;
+    void authClient.recordMatch(summarySignature, {
+      mapId: `hell-command-${snapshot.seed}`,
+      mapName: 'Hell Command Sector',
+      mode: 'hell_command',
+      durationSec: snapshot.summary.durationSec,
+      result: snapshot.summary.result,
+      winnerTeam: snapshot.summary.result === 'victory' ? auth.user.username : 'HOSTILES',
+      playerFaction: auth.user.username,
+      enemyFaction: 'HOSTILE LEGION',
+      isMultiplayer: Boolean(net.activeRoom),
+      participants: [
+        {
+          slotId: 'slot-1',
+          displayName: auth.user.username,
+          isAi: false,
+          faction: 'HELL COMMAND',
+          team: 'squad',
+          color: '#F43F5E',
+          result: snapshot.summary.result,
+          unitsEliminated: snapshot.summary.enemiesEliminated,
+          buildingsConstructed: snapshot.summary.objectivesCompleted,
+          squadsLost: Math.max(0, 4 - snapshot.summary.survivors),
+          supplyEarned: snapshot.summary.creditsRemaining,
+        },
+      ],
+    });
+  }, [auth.user, net.activeRoom, snapshot.phase, snapshot.seed, snapshot.summary, summarySignature]);
+
   useEffect(() => {
     if (terrainReady) return;
     let cancelled = false;
@@ -103,6 +159,9 @@ export function HellCommandClient() {
 
   const handleReturnHome = () => {
     engine.detachCanvas();
+    if (net.activeRoom) {
+      void networkClient.leaveRoom();
+    }
     router.push('/');
   };
 

@@ -223,17 +223,13 @@ class SessionStore {
   }
 
   subscribe = (listener: () => void): (() => void) => {
-    this.loadIfNeeded();
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   };
 
-  getSnapshot = (): SessionState => {
-    this.loadIfNeeded();
-    return this.state;
-  };
+  getSnapshot = (): SessionState => this.state;
 
   getServerSnapshot = (): SessionState => SERVER_SNAPSHOT;
 

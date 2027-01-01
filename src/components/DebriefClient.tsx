@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useEffect, useSyncExternalStore } from 'react';
 import { Home, Play, Trophy } from 'lucide-react';
+import { authClient } from '@/lib/client/authClient';
 import { GAME_CONFIG } from '@/src/config/gameConfig';
 import { networkClient } from '@/src/engine/NetworkClient';
 import { sessionStore } from '@/src/store/sessionStore';
@@ -19,13 +20,59 @@ export function DebriefClient() {
     networkClient.getSnapshot,
     networkClient.getServerSnapshot,
   );
+  const auth = useSyncExternalStore(
+    authClient.subscribe,
+    authClient.getSnapshot,
+    authClient.getServerSnapshot,
+  );
+
+  const summary = session.lastSummary;
+  const cameFromMp = Boolean(net.activeRoom);
+  const summarySignature = summary
+    ? `${summary.worldSeed}:${summary.mode}:${summary.result}:${summary.durationSec.toFixed(2)}:${summary.playerScore}`
+    : '';
 
   useEffect(() => {
     document.body.dataset.state = 'gameover';
   }, []);
 
-  const summary = session.lastSummary;
-  const cameFromMp = Boolean(net.activeRoom);
+  useEffect(() => {
+    if (!summary || !auth.user || !summarySignature) return;
+    const playerRow = summary.standings.find((r) => r.isPlayer) ?? summary.standings[0];
+    const rivalRow = summary.standings.find((r) => !r.isPlayer);
+    void authClient.recordMatch(`sd:${summarySignature}`, {
+      mapId: summary.mapId,
+      mapName: summary.mapName,
+      mode: `sector_drop_${summary.mode}`,
+      durationSec: summary.durationSec,
+      result: summary.result,
+      winnerTeam:
+        summary.result === 'draw'
+          ? 'DRAW'
+          : (summary.standings[0]?.callsign ?? playerRow?.callsign ?? 'VANGUARD'),
+      playerFaction: playerRow?.callsign ?? 'VANGUARD',
+      enemyFaction: rivalRow?.callsign ?? 'HOSTILE',
+      isMultiplayer: cameFromMp,
+      participants: summary.standings.map((row) => ({
+        slotId: row.id,
+        displayName: row.callsign,
+        isAi: row.type === 'ai',
+        faction: row.callsign,
+        team: row.isPlayer ? 'player' : 'rival',
+        color: row.colorHex,
+        result:
+          summary.result === 'draw'
+            ? 'draw'
+            : row.rank === 1
+              ? 'victory'
+              : 'defeat',
+        unitsEliminated: row.racesWon,
+        buildingsConstructed: row.buildingsHeld,
+        squadsLost: 0,
+        supplyEarned: row.score,
+      })),
+    });
+  }, [auth.user, cameFromMp, summary, summarySignature]);
 
   if (!summary) {
     return (
@@ -58,7 +105,7 @@ export function DebriefClient() {
               }}
             >
               <Home className="h-4 w-4" />
-              Lobby
+              Main Menu
             </Link>
           </div>
         </TacticalFrame>
@@ -224,7 +271,7 @@ export function DebriefClient() {
             }}
           >
             <Home className="h-4 w-4" />
-            Return to Lobby
+            Return to Main Menu
           </Link>
         </div>
       </div>

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getDb, initDatabaseSchema, resolveSqliteDbPath } from '@/lib/server/db';
 import type { IRoomRepository, MatchStatsRecord, SectorRoomState } from '../types';
 
 const STALE_ROOM_TTL_MS = 2 * 60 * 60 * 1000;
@@ -15,6 +16,7 @@ function serializeSafeRoomState(room: SectorRoomState): string {
     hostSlot,
     hostClientId,
     status,
+    gameType,
     mode,
     mapId,
     worldSeed,
@@ -33,6 +35,7 @@ function serializeSafeRoomState(room: SectorRoomState): string {
     hostSlot,
     ...(hostClientId ? { hostClientId } : {}),
     status,
+    ...(gameType ? { gameType } : {}),
     mode,
     mapId,
     worldSeed,
@@ -56,51 +59,32 @@ function parseJsonSafe<T>(raw: unknown): T | null {
 /**
  * GoF Repository Strategy: Zero-native-build Persistent SQLite Repository.
  *
- * Uses Node 22's built-in `node:sqlite` (`DatabaseSync`) with WAL mode enabled so
- * PaaSTA.cloud containers persist rooms & match statistics cleanly across restarts
- * with zero native `node-gyp` dependencies.
+ * Uses Node 22's built-in `node:sqlite` (`DatabaseSync`) via the unified
+ * singleton in `lib/server/db.ts` so rooms, auth, friends, invites, and match
+ * history share one persistent WAL-mode database (`/app/data/sectordrop.db`).
  */
 export class SqliteRoomRepository implements IRoomRepository {
   public readonly providerName = 'sqlite' as const;
   private readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly ownsConnection: boolean;
   private closed = false;
 
   constructor(dbPath?: string) {
-    const rawPath = (dbPath && dbPath.trim()) || process.env.SQLITE_DB_PATH?.trim() || './data/sectordrop.db';
-    this.dbPath = rawPath === ':memory:' ? ':memory:' : path.resolve(rawPath);
+    const defaultPath = resolveSqliteDbPath();
+    this.dbPath = resolveSqliteDbPath(dbPath);
 
-    if (this.dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    if (!dbPath || this.dbPath === defaultPath) {
+      this.db = getDb();
+      this.ownsConnection = false;
+    } else {
+      if (this.dbPath !== ':memory:') {
+        fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+      }
+      this.db = new DatabaseSync(this.dbPath);
+      initDatabaseSchema(this.db);
+      this.ownsConnection = true;
     }
-
-    this.db = new DatabaseSync(this.dbPath);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
-
-      CREATE TABLE IF NOT EXISTS rooms (
-        code TEXT PRIMARY KEY,
-        status TEXT NOT NULL,
-        updated_at INTEGER NOT NULL,
-        payload_json TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_rooms_status_updated ON rooms (status, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS match_stats (
-        match_id TEXT PRIMARY KEY,
-        room_code TEXT NOT NULL,
-        map_id TEXT NOT NULL,
-        mode TEXT NOT NULL,
-        winner_slot TEXT,
-        duration_seconds INTEGER NOT NULL,
-        total_ticks INTEGER NOT NULL,
-        finished_at INTEGER NOT NULL,
-        payload_json TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_match_stats_finished ON match_stats (finished_at DESC);
-    `);
   }
 
   public getDatabasePath(): string {
@@ -236,6 +220,7 @@ export class SqliteRoomRepository implements IRoomRepository {
   public close(): void {
     if (this.closed) return;
     this.closed = true;
+    if (!this.ownsConnection) return;
     try {
       this.db.close();
     } catch {

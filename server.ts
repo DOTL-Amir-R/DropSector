@@ -7,6 +7,7 @@ import {
   PaastaNodeAdapter,
   SECTOR_WS_PATH,
 } from './backend';
+import { closeDb } from './lib/server/db';
 
 const dev = process.env.NODE_ENV !== 'production';
 const hostname = '0.0.0.0';
@@ -48,6 +49,7 @@ app.prepare().then(() => {
   const shutdown = () => {
     backendAdapter.dispose();
     roomManager.dispose();
+    closeDb();
     server.close(() => {
       process.exit(0);
     });

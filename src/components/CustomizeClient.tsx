@@ -65,7 +65,7 @@ export function CustomizeClient() {
               }}
             >
               <ArrowLeft className="h-4 w-4" />
-              Lobby
+              Main Menu
             </Link>
             <h1 className="sd-display text-2xl font-bold leading-none sm:text-4xl">
               Faction &amp; Theme Console

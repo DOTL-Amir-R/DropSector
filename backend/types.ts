@@ -16,6 +16,7 @@ export const ALL_PLAYER_SLOTS: readonly PlayerSlotId[] = [
 ] as const;
 
 export type SectorRoomStatus = 'lobby' | 'playing' | 'finished';
+export type MultiplayerGameType = 'sector_drop' | 'hell_command';
 export type SectorAccuracyTier = 'PERFECT' | 'GOOD' | 'MISS';
 export type SectorCommandType =
   | 'PLACE_LINE'
@@ -54,6 +55,7 @@ export interface SectorRoomState {
   hostSlot: PlayerSlotId;
   hostClientId?: string;
   status: SectorRoomStatus;
+  gameType?: MultiplayerGameType;
   mode: GameModeId;
   mapId: string;
   worldSeed: number;
@@ -70,6 +72,7 @@ export interface SerializedRoomMeta {
   isPrivate: boolean;
   hostSlot: PlayerSlotId;
   status: SectorRoomStatus;
+  gameType?: MultiplayerGameType;
   mode: GameModeId;
   mapId: string;
   worldSeed: number;
@@ -432,6 +435,7 @@ export interface BackendInboundRequest {
   ready?: boolean;
   slotType?: 'human' | 'ai' | 'open';
   difficulty?: DifficultyId;
+  gameType?: MultiplayerGameType;
   mode?: GameModeId;
   mapId?: string;
   worldSeed?: number;

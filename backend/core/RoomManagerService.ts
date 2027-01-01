@@ -12,6 +12,7 @@ import {
   type IRoomEventObserver,
   type IRoomRepository,
   type ISectorRoomEngine,
+  type MultiplayerGameType,
   type PlayerSlotId,
   type RoomSlotInfo,
   type SectorCommandPacket,
@@ -76,6 +77,10 @@ function sanitizeDifficulty(raw?: unknown): DifficultyId {
 
 function sanitizeMode(raw?: unknown): GameModeId {
   return raw === 'classic' || raw === 'tactical' ? raw : GAME_CONFIG.defaults.mode;
+}
+
+function sanitizeGameType(raw?: unknown): MultiplayerGameType {
+  return raw === 'hell_command' ? 'hell_command' : 'sector_drop';
 }
 
 function sanitizeSeed(raw?: unknown): number {
@@ -402,6 +407,7 @@ export class RoomManagerService {
       isPrivate: room.isPrivate,
       hostSlot: room.hostSlot,
       status: room.status,
+      gameType: sanitizeGameType(room.gameType),
       mode: room.mode,
       mapId: room.mapId,
       worldSeed: room.worldSeed,
@@ -650,6 +656,7 @@ export class RoomManagerService {
         hostSlot: 'slot-1',
         hostClientId: req.clientId?.trim() || undefined,
         status: 'lobby',
+        gameType: sanitizeGameType(req.gameType),
         mode: sanitizeMode(req.mode),
         mapId: resolveWorldPreset(req.mapId || GAME_CONFIG.defaults.mapId).id,
         worldSeed: sanitizeSeed(req.worldSeed),
@@ -989,6 +996,7 @@ export class RoomManagerService {
         typeof req.isPrivate === 'boolean' ||
         typeof req.password === 'string' ||
         typeof req.roomName === 'string' ||
+        typeof req.gameType === 'string' ||
         typeof req.mode === 'string' ||
         typeof req.mapId === 'string' ||
         typeof req.worldSeed === 'number' ||
@@ -1034,6 +1042,7 @@ export class RoomManagerService {
       if (typeof req.roomName === 'string' && req.roomName.trim()) {
         room.roomName = req.roomName.trim().slice(0, 36);
       }
+      if (req.gameType) room.gameType = sanitizeGameType(req.gameType);
       if (req.mode) room.mode = sanitizeMode(req.mode);
       if (req.mapId) room.mapId = resolveWorldPreset(req.mapId).id;
       if (typeof req.worldSeed === 'number' && Number.isFinite(req.worldSeed)) {
@@ -1161,6 +1170,7 @@ export class RoomManagerService {
         };
       }
 
+      if (req.gameType) room.gameType = sanitizeGameType(req.gameType);
       if (req.mode) room.mode = sanitizeMode(req.mode);
       if (req.mapId) room.mapId = resolveWorldPreset(req.mapId).id;
       if (typeof req.matchDurationSec === 'number' && Number.isFinite(req.matchDurationSec)) {

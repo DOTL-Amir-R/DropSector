@@ -8,6 +8,12 @@ export const ECONOMY_SCALE = 1.0;
 export const MATCH_DURATION_OPTIONS = [300, 600, 900] as const;
 export type MatchDurationSec = (typeof MATCH_DURATION_OPTIONS)[number];
 
+export const MATCH_DURATION_LABELS: Record<MatchDurationSec, string> = {
+  300: '5 MIN',
+  600: '10 MIN',
+  900: '15 MIN',
+};
+
 export function sanitizeMatchDurationSec(raw: unknown): MatchDurationSec {
   const num = Number(raw);
   if (num === 300 || num === 600 || num === 900) return num;

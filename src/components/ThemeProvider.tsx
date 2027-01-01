@@ -1,7 +1,9 @@
 'use client';
 
 import { useEffect, useSyncExternalStore } from 'react';
+import { authClient } from '@/lib/client/authClient';
 import { resolveTheme, themeToCssVars } from '@/src/config/theme';
+import { networkClient } from '@/src/engine/NetworkClient';
 import { sessionStore } from '@/src/store/sessionStore';
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
@@ -16,6 +18,12 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     session.config.roster.find((r) => r.type === 'human')?.colorHex ??
     session.config.roster[0]?.colorHex ??
     '#FACC15';
+
+  useEffect(() => {
+    sessionStore.hydrate();
+    networkClient.hydrate();
+    void authClient.refresh();
+  }, []);
 
   useEffect(() => {
     const theme = resolveTheme(themeId);
