@@ -20,6 +20,15 @@ import {
   findNearestOpenWaterPoint,
   isPointInAnyLandmass,
 } from '@/src/engine/combatSystem';
+import { ENVIRONMENT_CONFIG } from '@/src/config/environmentConfig';
+import { NAVIGATION_CONFIG } from '@/src/config/navigationConfig';
+import { ObstacleSpatialGrid, type BuildingCollider } from '@/src/engine/collision/ObstacleCollision';
+import {
+  buildSectorDropObstacles,
+  type WaterObstacle,
+} from '@/src/engine/environment/ObstaclePlacer';
+import { buildSectorDropNavGrid, NavGrid } from '@/src/engine/navigation/NavGrid';
+import { Pathfinder } from '@/src/engine/navigation/Pathfinder';
 import { pointInPolygon } from '@/src/engine/geometry';
 import { GroundUnitController } from '@/src/engine/groundUnitController';
 import { buildMatchStandings } from '@/src/engine/matchStandings';
@@ -98,6 +107,10 @@ export class SectorRoomEngine implements ISectorRoomEngine {
   private groundUnits = new GroundUnitController();
   private navalUnits = new NavalUnitController();
   private combatSystem = new CombatSystem();
+  private obstacleGrid: ObstacleSpatialGrid = new ObstacleSpatialGrid([]);
+  private waterObstacles: WaterObstacle[] = [];
+  private navGrid: NavGrid = new NavGrid(2048, 2048);
+  private pathfinder: Pathfinder = new Pathfinder(this.navGrid);
   private airportSeq = 1;
   private structureSeq = 1;
   private matchDurationSec: MatchDurationSec = sanitizeMatchDurationSec(GAME_CONFIG.matchDurationSec);
@@ -124,6 +137,51 @@ export class SectorRoomEngine implements ISectorRoomEngine {
     return this.tick;
   }
 
+  public getObstacleGrid(): ObstacleSpatialGrid {
+    return this.obstacleGrid;
+  }
+
+  public getNavGrid(): NavGrid {
+    return this.navGrid;
+  }
+
+  public getPathfinder(): Pathfinder {
+    return this.pathfinder;
+  }
+
+  private buildSolidBuildingList(): BuildingCollider[] {
+    const out: BuildingCollider[] = [];
+    for (const sub of this.subSectorMap.values()) {
+      if (sub.building) {
+        out.push({
+          id: sub.building.id,
+          x: sub.building.x,
+          y: sub.building.y,
+          radius: NAVIGATION_CONFIG.preplacedBuildingRadiusPx,
+        });
+      }
+    }
+    for (const ch of this.chunks) {
+      for (const ap of ch.airports) {
+        out.push({
+          id: ap.id,
+          x: ap.x,
+          y: ap.y,
+          radius: ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.airport,
+        });
+      }
+      for (const st of ch.structures) {
+        out.push({
+          id: st.id,
+          x: st.x,
+          y: st.y,
+          radius: ENVIRONMENT_CONFIG.collision.buildingFootprintRadii[st.type],
+        });
+      }
+    }
+    return out;
+  }
+
   public syncRoomConfig(room: SectorRoomState, resetMatch: boolean = false): void {
     this.roomSnapshot = room;
     if (!resetMatch && this.phase === 'playing') {
@@ -142,6 +200,31 @@ export class SectorRoomEngine implements ISectorRoomEngine {
     this.matchDurationSec = sanitizeMatchDurationSec(room.matchDurationSec);
     this.rng = createSeededRng((room.worldSeed ^ 0x9e3779b1) >>> 0);
     this.world = generateWorld(room.mapId, room.mode, room.worldSeed);
+    const { land: landObstacles, water: waterObstacles } = buildSectorDropObstacles(
+      this.world,
+      NAVIGATION_CONFIG.seaRockCollisionRadiusPx,
+    );
+    this.obstacleGrid = new ObstacleSpatialGrid(landObstacles);
+    this.waterObstacles = waterObstacles;
+    const preplacedBuildings: { x: number; y: number; radius: number }[] = [];
+    for (const ch of this.world.chunks) {
+      for (const s of ch.subSectors) {
+        if (s.building) {
+          preplacedBuildings.push({
+            x: s.building.x,
+            y: s.building.y,
+            radius: NAVIGATION_CONFIG.preplacedBuildingRadiusPx,
+          });
+        }
+      }
+    }
+    this.navGrid = buildSectorDropNavGrid(
+      this.world,
+      landObstacles,
+      waterObstacles,
+      preplacedBuildings,
+    );
+    this.pathfinder = new Pathfinder(this.navGrid);
     this.subSectorMap.clear();
     this.chunks = this.world.chunks.map((chunkData) => {
       const subSectors: SubSectorRuntimeState[] = chunkData.subSectors.map((data, si) => {
@@ -495,6 +578,14 @@ export class SectorRoomEngine implements ISectorRoomEngine {
       return { accepted: false, error: 'Insufficient clearance from existing structures.' };
     }
 
+    const footprintRadius = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii[payload.structureType];
+    if (
+      this.obstacleGrid.overlapsBlockingObstacle(pt.x, pt.y, footprintRadius) ||
+      !this.navGrid.isFootprintClearForBuilding(pt.x, pt.y, footprintRadius)
+    ) {
+      return { accepted: false, error: 'Blocked by terrain obstacle, water, or existing building.' };
+    }
+
     this.addFactionRequisition(senderSlot, -cfg.cost);
     const meta = getStructureMeta(payload.structureType);
 
@@ -532,6 +623,8 @@ export class SectorRoomEngine implements ISectorRoomEngine {
       };
       ch.structures.push(structure);
     }
+    this.navGrid.setFootprintBlocked(pt.x, pt.y, footprintRadius, true);
+    this.pathfinder.invalidateIntersectingPaths(pt.x, pt.y, footprintRadius);
 
     this.lastEventText = `${this.getFaction(senderSlot)?.callsign ?? senderSlot} built ${meta.shortCode} in ${sub.data.code}`;
     return { accepted: true };
@@ -620,12 +713,17 @@ export class SectorRoomEngine implements ISectorRoomEngine {
         return { accepted: false, error: 'Barracks sub-sector missing.' };
       }
       this.addFactionRequisition(senderSlot, -spec.cost);
+      const lm = this.chunks[sub.data.chunkIndex]?.data.landmasses.find(
+        (l) => l.id === sub.data.landmassId,
+      );
       this.groundUnits.spawnSquad({
         unitId,
         ownerId: senderSlot,
         colorHex: faction.colorHex,
         barracks: openBarracks,
         landmassId: sub.data.landmassId,
+        navGrid: this.navGrid,
+        landmassOutline: lm?.outline,
       });
       this.lastEventText = `${faction.callsign} deployed ${spec.shortCode}`;
       return { accepted: true };
@@ -660,6 +758,7 @@ export class SectorRoomEngine implements ISectorRoomEngine {
         yardId: openYard.id,
         spawnPt,
         chunks: this.chunks,
+        navGrid: this.navGrid,
       });
       this.lastEventText = `${faction.callsign} launched ${spec.shortCode}`;
       return { accepted: true };
@@ -679,36 +778,47 @@ export class SectorRoomEngine implements ISectorRoomEngine {
       }
       let ok = false;
       if (payload.targetKind === 'ship' && payload.targetEntityId) {
-        ok = this.groundUnits.commandSquad(sq.id, senderSlot, {
-          kind: 'ship',
-          shipId: payload.targetEntityId,
-        });
+        ok = this.groundUnits.commandSquad(
+          sq.id,
+          senderSlot,
+          { kind: 'ship', shipId: payload.targetEntityId },
+          this.pathfinder,
+        );
       } else if (payload.targetKind === 'squad' && payload.targetEntityId) {
-        ok = this.groundUnits.commandSquad(sq.id, senderSlot, {
-          kind: 'squad',
-          squadId: payload.targetEntityId,
-        });
+        ok = this.groundUnits.commandSquad(
+          sq.id,
+          senderSlot,
+          { kind: 'squad', squadId: payload.targetEntityId },
+          this.pathfinder,
+        );
       } else if (payload.targetKind === 'structure' && payload.targetEntityId) {
-        ok = this.groundUnits.commandSquad(sq.id, senderSlot, {
-          kind: 'structure',
-          structureId: payload.targetEntityId,
-        });
+        ok = this.groundUnits.commandSquad(
+          sq.id,
+          senderSlot,
+          { kind: 'structure', structureId: payload.targetEntityId },
+          this.pathfinder,
+        );
       } else if (payload.targetKind === 'airport' && payload.targetEntityId) {
-        ok = this.groundUnits.commandSquad(sq.id, senderSlot, {
-          kind: 'airport',
-          airportId: payload.targetEntityId,
-        });
+        ok = this.groundUnits.commandSquad(
+          sq.id,
+          senderSlot,
+          { kind: 'airport', airportId: payload.targetEntityId },
+          this.pathfinder,
+        );
       } else if (payload.targetKind === 'subSector' && payload.targetEntityId) {
-        ok = this.groundUnits.commandSquad(sq.id, senderSlot, {
-          kind: 'subSector',
-          subSectorId: payload.targetEntityId,
-        });
+        ok = this.groundUnits.commandSquad(
+          sq.id,
+          senderSlot,
+          { kind: 'subSector', subSectorId: payload.targetEntityId },
+          this.pathfinder,
+        );
       } else {
-        ok = this.groundUnits.commandSquad(sq.id, senderSlot, {
-          kind: 'point',
-          x: payload.targetX,
-          y: payload.targetY,
-        });
+        ok = this.groundUnits.commandSquad(
+          sq.id,
+          senderSlot,
+          { kind: 'point', x: payload.targetX, y: payload.targetY },
+          this.pathfinder,
+        );
       }
       return ok
         ? { accepted: true }
@@ -726,14 +836,16 @@ export class SectorRoomEngine implements ISectorRoomEngine {
           ship.id,
           senderSlot,
           { kind: 'ship', shipId: payload.targetEntityId },
-          this.chunks
+          this.chunks,
+          this.pathfinder,
         );
       } else if (payload.targetKind === 'subSector' && payload.targetEntityId) {
         ok = this.navalUnits.commandShip(
           ship.id,
           senderSlot,
           { kind: 'subSector', subSectorId: payload.targetEntityId },
-          this.chunks
+          this.chunks,
+          this.pathfinder,
         );
       } else if (payload.targetKind === 'beach') {
         const sub = payload.targetEntityId
@@ -757,7 +869,8 @@ export class SectorRoomEngine implements ISectorRoomEngine {
             subSectorId: subId,
             landmassId: lm.id,
           },
-          this.chunks
+          this.chunks,
+          this.pathfinder,
         );
       } else if (
         ship.unitId === 'transporter' &&
@@ -779,14 +892,16 @@ export class SectorRoomEngine implements ISectorRoomEngine {
             subSectorId: sub?.data.id ?? lm.subSectorIds[0] ?? '',
             landmassId: lm.id,
           },
-          this.chunks
+          this.chunks,
+          this.pathfinder,
         );
       } else {
         ok = this.navalUnits.commandShip(
           ship.id,
           senderSlot,
           { kind: 'point', x: payload.targetX, y: payload.targetY },
-          this.chunks
+          this.chunks,
+          this.pathfinder,
         );
       }
       return ok
@@ -847,21 +962,33 @@ export class SectorRoomEngine implements ISectorRoomEngine {
 
     if (this.roomSnapshot.mode === 'tactical') {
       const getFactionColor = (fid: string) => this.getFaction(fid)?.colorHex ?? '#F59E0B';
+      this.pathfinder.beginTick();
+      const buildingColliders = this.buildSolidBuildingList();
 
-      this.groundUnits.update(dt, this.chunks, this.subSectorMap, this.navalUnits.ships, {
-        onDamageSubSector: (subId, attackerId, raw, ap) => {
-          this.damageSubSector(subId, attackerId, raw, ap);
+      this.groundUnits.update(
+        dt,
+        this.chunks,
+        this.subSectorMap,
+        this.navalUnits.ships,
+        {
+          onDamageSubSector: (subId, attackerId, raw, ap) => {
+            this.damageSubSector(subId, attackerId, raw, ap);
+          },
+          onDamageStructure: (structureId, attackerId, raw, ap) => {
+            this.damageStructure(structureId, attackerId, raw, ap);
+          },
+          onDamageAirport: (airportId, attackerId, raw, ap) => {
+            this.damageAirport(airportId, attackerId, raw, ap, 1);
+          },
+          onFireTracer: (ownerId, colorHex, x1, y1, x2, y2) => {
+            this.combatSystem.emitTracer(ownerId, colorHex, x1, y1, x2, y2, 0.16);
+          },
         },
-        onDamageStructure: (structureId, attackerId, raw, ap) => {
-          this.damageStructure(structureId, attackerId, raw, ap);
-        },
-        onDamageAirport: (airportId, attackerId, raw, ap) => {
-          this.damageAirport(airportId, attackerId, raw, ap, 1);
-        },
-        onFireTracer: (ownerId, colorHex, x1, y1, x2, y2) => {
-          this.combatSystem.emitTracer(ownerId, colorHex, x1, y1, x2, y2, 0.16);
-        },
-      });
+        this.obstacleGrid,
+        this.pathfinder,
+        buildingColliders,
+        this.elapsedSec,
+      );
 
       this.navalUnits.update(
         dt,
@@ -879,7 +1006,9 @@ export class SectorRoomEngine implements ISectorRoomEngine {
           onFireTracer: (ownerId, colorHex, x1, y1, x2, y2) => {
             this.combatSystem.emitTracer(ownerId, colorHex, x1, y1, x2, y2, 0.2);
           },
-        }
+        },
+        this.pathfinder,
+        this.waterObstacles,
       );
 
       if (GAME_CONFIG.features.enableAirportsAndJets) {
@@ -1400,12 +1529,19 @@ export class SectorRoomEngine implements ISectorRoomEngine {
         if (ch.airports[i].subSectorId === sub.data.id) {
           const ap = ch.airports[i];
           ch.airports.splice(i, 1);
+          const r = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.airport;
+          this.navGrid.setFootprintBlocked(ap.x, ap.y, r, false);
+          this.pathfinder.invalidateIntersectingPaths(ap.x, ap.y, r);
           this.airUnits.reassignJetsFromAirport(ap.id, ap.ownerId, this.chunks);
         }
       }
       for (let i = ch.structures.length - 1; i >= 0; i--) {
         if (ch.structures[i].subSectorId === sub.data.id) {
+          const st = ch.structures[i];
           ch.structures.splice(i, 1);
+          const r = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii[st.type];
+          this.navGrid.setFootprintBlocked(st.x, st.y, r, false);
+          this.pathfinder.invalidateIntersectingPaths(st.x, st.y, r);
         }
       }
     }
@@ -1445,6 +1581,9 @@ export class SectorRoomEngine implements ISectorRoomEngine {
       ap.damageFlashTimer = 1;
       if (res.destroyed) {
         ch.airports.splice(idx, 1);
+        const r = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.airport;
+        this.navGrid.setFootprintBlocked(ap.x, ap.y, r, false);
+        this.pathfinder.invalidateIntersectingPaths(ap.x, ap.y, r);
         this.airUnits.reassignJetsFromAirport(ap.id, ap.ownerId, this.chunks);
         this.lastEventText = `Airbase destroyed in sector ${ch.data.code}`;
       }
@@ -1469,6 +1608,9 @@ export class SectorRoomEngine implements ISectorRoomEngine {
       st.damageFlashTimer = 1;
       if (res.destroyed) {
         ch.structures.splice(idx, 1);
+        const r = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii[st.type];
+        this.navGrid.setFootprintBlocked(st.x, st.y, r, false);
+        this.pathfinder.invalidateIntersectingPaths(st.x, st.y, r);
         this.lastEventText = `${getStructureMeta(st.type).shortCode} destroyed`;
       }
       return;

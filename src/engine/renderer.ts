@@ -2,6 +2,8 @@ import { getAircraftType } from '@/src/config/aircraft';
 import { getBuildingType } from '@/src/config/buildings';
 import { COMBAT_CONFIG } from '@/src/config/combatConfig';
 import { rgba } from '@/src/config/factions';
+import { environmentBaker } from './environment/EnvironmentBaker';
+import { buildChunkExclusionZones } from './environment/ObstaclePlacer';
 import {
   computeAircraftSpriteDrawSize,
   DEFAULT_GRAPHICS_PREFERENCES,
@@ -14,6 +16,7 @@ import type { IThemeConfig } from '@/src/config/theme';
 import { CHUNK_LABELS } from '@/src/config/worldConfig';
 import type { CameraController } from './camera';
 import { boundsIntersect } from './geometry';
+import { applyIsoGroundTransform } from './isometric';
 import { ProjectileSystem, type ArtilleryShell } from './projectileSystem';
 import { resolveEntityRenderer, type IEntityRenderer } from './renderers';
 import { getNavalUnitType } from '@/src/config/navalUnits';
@@ -117,6 +120,7 @@ class TacticalRenderer {
 
   clearCaches() {
     this.hatchCache.clear();
+    environmentBaker.invalidateBakedLayers();
   }
 
   private getHatchPattern(
@@ -188,20 +192,40 @@ class TacticalRenderer {
     } = params;
 
     const gfxPrefs = graphics ?? DEFAULT_GRAPHICS_PREFERENCES;
+    const activeMode = gfxPrefs.mode;
+    const isIso = activeMode === 'voxel_3d';
     const jetsRenderer = resolveEntityRenderer(getEffectiveJetGraphicsMode(gfxPrefs));
     const buildingsRenderer = resolveEntityRenderer(getEffectiveBuildingGraphicsMode(gfxPrefs));
     const factionMap = new Map(factions.map((f) => [f.id, f]));
-    const visibleBounds = camera.getVisibleWorldBounds(width, height, 110);
+    const visibleBounds = camera.getVisibleWorldBounds(width, height, isIso ? 320 : 110);
 
-    // 1. Static ocean backdrop
+    // 1. Ocean backdrop (TRANSPARENT in voxel_3d so Three.js InstancedMesh canvas shows underneath!)
     ctx.save();
-    ctx.fillStyle = theme.canvas.background;
-    ctx.fillRect(0, 0, width, height);
+    if (isIso) {
+      ctx.clearRect(0, 0, width, height);
+    } else {
+      ctx.fillStyle = activeMode === 'normal_canvas' ? '#0c1f31' : '#0f4c75';
+      ctx.fillRect(0, 0, width, height);
+    }
 
-    // Camera transform (screen <-> world)
+    // Use deterministic baseline exclusion zones so baked obstacles match GameEngine & SectorRoomEngine 1:1
+
+    // Camera transform (screen <-> world ground plane at exact live yaw/pitch!)
     ctx.translate(width / 2 + shakeOffset.x, height / 2 + shakeOffset.y);
     ctx.scale(camera.zoom, camera.zoom);
+    if (isIso) applyIsoGroundTransform(ctx, camera.yawDeg, camera.pitchDeg);
     ctx.translate(-camera.x, -camera.y);
+
+    // 1b. World-locked deep ocean GLB terrain backdrop extending outside chunk borders
+    if (!isIso) {
+      environmentBaker.drawDeepOceanBackdrop(
+        ctx,
+        visibleBounds.minX,
+        visibleBounds.minY,
+        visibleBounds.width,
+        visibleBounds.height,
+      );
+    }
 
     // 2. World-locked tactical drafting grid (NO rotating radar sweep)
     this.drawWorldGrid(ctx, world, theme, visibleBounds, camera.zoom);
@@ -222,13 +246,37 @@ class TacticalRenderer {
 
       this.drawChunkFrame(ctx, chunk, theme, camera.zoom);
 
-      // 4a. Landmass base fills, static inner contour & outer coastline
+      // 4a. Top-down single-draw-call pre-baked ocean+forest layer (pixel_2d & normal_canvas)
+      if (!isIso) {
+        const baked = environmentBaker.getOrBakeSectorChunkCanvas(
+          world.seed,
+          chunk.data,
+          buildChunkExclusionZones(chunk.data),
+          activeMode,
+        );
+        if (baked) {
+          ctx.save();
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(
+            baked.canvas,
+            chunk.data.bounds.minX,
+            chunk.data.bounds.minY,
+            chunk.data.bounds.width,
+            chunk.data.bounds.height,
+          );
+          ctx.restore();
+        } else {
+          for (const lm of chunk.data.landmasses) {
+            if (!boundsIntersect(lm.bounds, visibleBounds)) continue;
+            tracePath(ctx, lm.outline, true);
+            ctx.fillStyle = theme.canvas.landFill;
+            ctx.fill();
+          }
+        }
+      }
+
       for (const lm of chunk.data.landmasses) {
         if (!boundsIntersect(lm.bounds, visibleBounds)) continue;
-        tracePath(ctx, lm.outline, true);
-        ctx.fillStyle = theme.canvas.landFill;
-        ctx.fill();
-
         if (lm.contour.length > 2) {
           tracePath(ctx, lm.contour, true);
           ctx.strokeStyle = theme.canvas.landInnerContour;
@@ -560,8 +608,8 @@ class TacticalRenderer {
 
     ctx.restore();
 
-    // Subtle edge vignette in screen space
-    if (!theme.isLight) {
+    // Subtle edge vignette in screen space (DISABLED in pixel_2d & voxel_3d for raw unmodified colors!)
+    if (!theme.isLight && activeMode === 'normal_canvas') {
       const grad = ctx.createRadialGradient(
         width / 2,
         height / 2,

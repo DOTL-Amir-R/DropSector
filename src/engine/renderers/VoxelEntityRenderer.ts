@@ -7,9 +7,10 @@ import type {
 } from './types';
 
 /**
- * Placeholder stub for the upcoming 3D Voxel graphics mode.
- * Registered with `available: false` in GRAPHICS_MODES so future voxel pipelines
- * plug in here without touching GameEngine or TacticalRenderer.
+ * 2.5D Isometric Voxel (`voxel_3d`) Entity Overlay Renderer.
+ * Paired with `VoxelWorldRenderer` (Three.js InstancedMesh 3D terrain & props)
+ * while drawing crisp vector tactical units, buildings, and airports aligned
+ * onto the isometric ground plane.
  */
 export class VoxelEntityRenderer implements IEntityRenderer {
   readonly id = 'voxel_3d' as const;

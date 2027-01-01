@@ -5,6 +5,7 @@ export * from './core/RoomManagerService';
 export * from './core/PresenceService';
 export * from './core/networkInterfaces';
 export * from './persistence/RoomRepository';
+export * from './persistence/SqliteRoomRepository';
 export * from './adapters/paastaNodeAdapter';
 export * from './adapters/cloudflareDurableObject';
 export * from './clientConfig';

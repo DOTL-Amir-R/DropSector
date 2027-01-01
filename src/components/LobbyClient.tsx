@@ -37,6 +37,7 @@ import { GAME_CONFIG, type DifficultyId, type GameModeId } from '@/src/config/ga
 import { resolveTheme } from '@/src/config/theme';
 import { WORLD_PRESET_LIST } from '@/src/config/worldConfig';
 import { networkClient } from '@/src/engine/NetworkClient';
+import { environmentBaker } from '@/src/engine/environment/EnvironmentBaker';
 import { soundEngine } from '@/src/engine/sound';
 import type { RosterSlot } from '@/src/engine/types';
 import { generateWorld } from '@/src/engine/worldGenerator';
@@ -84,6 +85,7 @@ export function LobbyClient() {
   useEffect(() => {
     document.body.dataset.state = 'title';
     soundEngine.setMuted(config.muted);
+    void environmentBaker.ensureLoaded();
   }, [config.muted]);
 
   // Connect WebSocket & poll rooms while in Multiplayer tab or inside an active room

@@ -44,4 +44,14 @@ app.prepare().then(() => {
       );
     }
   });
+
+  const shutdown = () => {
+    backendAdapter.dispose();
+    roomManager.dispose();
+    server.close(() => {
+      process.exit(0);
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 });

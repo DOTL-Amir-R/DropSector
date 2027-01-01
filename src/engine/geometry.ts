@@ -3,7 +3,7 @@ import type { BoundingBox, Point } from './types';
 /**
  * Standard ray-casting point-in-polygon check.
  */
-export function pointInPolygon(pt: Point, polygon: Point[]): boolean {
+export function pointInPolygon(pt: Point, polygon: readonly Point[]): boolean {
   if (polygon.length < 3) return false;
   let inside = false;
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {

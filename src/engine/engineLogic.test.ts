@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { AIRCRAFT_SPEED_MULTIPLIER, getAircraftType } from '../config/aircraft';
 import { COMBAT_CONFIG, getAirportPadWorldPosition } from '../config/combatConfig';
@@ -23,6 +26,21 @@ import {
 import { getNavalUnitType } from '../config/navalUnits';
 import { getGroundUnitType } from '../config/units';
 import { WORLD_CONFIG } from '../config/worldConfig';
+import { ENVIRONMENT_CONFIG } from '../config/environmentConfig';
+import { NAV_FLAGS, NAVIGATION_CONFIG } from '../config/navigationConfig';
+import {
+  ObstacleSpatialGrid,
+  resolveCircleAgainstBuildings,
+} from './collision/ObstacleCollision';
+import { NavGrid } from './navigation/NavGrid';
+import { Pathfinder } from './navigation/Pathfinder';
+import { buildGroundBiomeGrid, sampleGroundTileId } from './environment/GroundGenerator';
+import { buildVoxelTerrainTilePlacements } from './environment/VoxelWorldRenderer';
+import {
+  buildSectorDropSolidObstacles,
+  distanceToPolygonEdge,
+  placeRegionProps,
+} from './environment/ObstaclePlacer';
 import { isBotAirDoctrineEnabled } from './botController';
 import { calculateEffectiveDamage, computeSubSectorMaxStats } from './combatMath';
 import { CameraController } from './camera';
@@ -37,7 +55,12 @@ import type { MatchConfig } from './types';
 import { CommandRegistry } from '../../backend/core/CommandRegistry';
 import { RoomManagerService } from '../../backend/core/RoomManagerService';
 import { SectorRoomEngine } from '../../backend/core/SectorRoomEngine';
-import { InMemoryRoomRepository } from '../../backend/persistence/RoomRepository';
+import {
+  CompositeCachedRoomRepository,
+  InMemoryRoomRepository,
+  RoomRepositoryFactory,
+} from '../../backend/persistence/RoomRepository';
+import { SqliteRoomRepository } from '../../backend/persistence/SqliteRoomRepository';
 import type { SectorRoomState } from '../../backend/types';
 
 function makeTestConfig(seed = 408219, features?: MatchConfig['features']): MatchConfig {
@@ -210,20 +233,31 @@ test('armor mitigation and sub-sector neutralization at 0 HP release building, d
 
   // Build an airport inside that captured sub-sector (cleared from any interior building)
   const findClearSite = (sub: (typeof target)) => {
-    if (!sub.building) return sub.data.centroid;
-    const offsets = [
-      { x: 40, y: 0 },
-      { x: -40, y: 0 },
-      { x: 0, y: 40 },
-      { x: 0, y: -40 },
-      { x: 35, y: 35 },
-      { x: -35, y: -35 },
-      { x: 35, y: -35 },
-      { x: -35, y: 35 },
+    const base = sub.building ?? sub.data.centroid;
+    const candidates = [
+      sub.data.centroid,
+      { x: base.x + 48, y: base.y },
+      { x: base.x - 48, y: base.y },
+      { x: base.x, y: base.y + 48 },
+      { x: base.x, y: base.y - 48 },
+      { x: base.x + 42, y: base.y + 42 },
+      { x: base.x - 42, y: base.y - 42 },
+      { x: base.x + 42, y: base.y - 42 },
+      { x: base.x - 42, y: base.y + 42 },
     ];
-    for (const off of offsets) {
-      const pt = { x: sub.building.x + off.x, y: sub.building.y + off.y };
-      if (pointInPolygon(pt, sub.data.polygon)) return pt;
+    for (const pt of candidates) {
+      if (pointInPolygon(pt, sub.data.polygon) && engine.canPlaceStructureAt('player-1', 'airport', pt).valid) {
+        return pt;
+      }
+    }
+    for (let r = 16; r <= 120; r += 12) {
+      for (let i = 0; i < 16; i++) {
+        const ang = (i / 16) * Math.PI * 2;
+        const pt = { x: base.x + Math.cos(ang) * r, y: base.y + Math.sin(ang) * r };
+        if (pointInPolygon(pt, sub.data.polygon) && engine.canPlaceStructureAt('player-1', 'airport', pt).valid) {
+          return pt;
+        }
+      }
     }
     return sub.data.centroid;
   };
@@ -262,19 +296,20 @@ test('armor mitigation and sub-sector neutralization at 0 HP release building, d
 });
 
 test('airport enforces max 4 jets/airport, max 2 airports/chunk, fuel burn, RTB, refueling, and relaunch', () => {
-  const findClearSite = (sub: ReturnType<GameEngine['getAllSubSectors']>[number]) => {
-    if (!sub.building) return sub.data.centroid;
-    const offsets = [
-      { x: 40, y: 0 },
-      { x: -40, y: 0 },
-      { x: 0, y: 40 },
-      { x: 0, y: -40 },
-      { x: 35, y: 35 },
-      { x: -35, y: -35 },
-    ];
-    for (const off of offsets) {
-      const pt = { x: sub.building.x + off.x, y: sub.building.y + off.y };
-      if (pointInPolygon(pt, sub.data.polygon)) return pt;
+  const findClearSite = (
+    eng: GameEngine,
+    sub: ReturnType<GameEngine['getAllSubSectors']>[number],
+  ) => {
+    const base = sub.building ?? sub.data.centroid;
+    for (let r = 0; r <= 120; r += 12) {
+      const steps = r === 0 ? 1 : 16;
+      for (let i = 0; i < steps; i++) {
+        const ang = (i / steps) * Math.PI * 2;
+        const pt = { x: base.x + Math.cos(ang) * r, y: base.y + Math.sin(ang) * r };
+        if (pointInPolygon(pt, sub.data.polygon) && eng.canPlaceStructureAt('player-1', 'airport', pt).valid) {
+          return pt;
+        }
+      }
     }
     return sub.data.centroid;
   };
@@ -296,9 +331,9 @@ test('airport enforces max 4 jets/airport, max 2 airports/chunk, fuel burn, RTB,
   }
 
   // Max 2 airports per chunk per faction
-  assert.equal(engine.buildAirportAt('player-1', findClearSite(chunk0Subs[0])), true);
-  assert.equal(engine.buildAirportAt('player-1', findClearSite(chunk0Subs[1])), true);
-  assert.equal(engine.buildAirportAt('player-1', findClearSite(chunk0Subs[2])), false);
+  assert.equal(engine.buildAirportAt('player-1', findClearSite(engine, chunk0Subs[0])), true);
+  assert.equal(engine.buildAirportAt('player-1', findClearSite(engine, chunk0Subs[1])), true);
+  assert.equal(engine.buildAirportAt('player-1', findClearSite(engine, chunk0Subs[2])), false);
   assert.equal(engine.getChunkAirports(0).length, COMBAT_CONFIG.airport.maxPerChunkPerFaction);
 
   // Build one more test engine with 1 airport to test 4-jet cap & fuel cycle
@@ -315,7 +350,7 @@ test('airport enforces max 4 jets/airport, max 2 airports/chunk, fuel burn, RTB,
       100,
     );
   }
-  assert.equal(fuelEngine.buildAirportAt('player-1', findClearSite(homeSub)), true);
+  assert.equal(fuelEngine.buildAirportAt('player-1', findClearSite(fuelEngine, homeSub)), true);
 
   const homeAirport = fuelEngine.getChunkAirports(homeSub.data.chunkIndex)[0];
   for (let i = 0; i < 4; i++) {
@@ -439,13 +474,13 @@ test('multi-sector landmasses have curved wavy organic borders and two-step Isla
   assert.equal(engine.getSnapshot().focusedLandmassId, null);
 });
 
-test('graphics mode registry defaults to pixel_2d, blocks unavailable voxel_3d, and supports per-category overrides', () => {
+test('graphics mode registry unlocks voxel_3d (2.5D isometric) and supports per-category overrides', () => {
   assert.equal(DEFAULT_GRAPHICS_MODE, 'pixel_2d');
   assert.equal(GRAPHICS_MODES.pixel_2d.available, true);
   assert.equal(GRAPHICS_MODES.normal_canvas.available, true);
-  assert.equal(GRAPHICS_MODES.voxel_3d.available, false);
+  assert.equal(GRAPHICS_MODES.voxel_3d.available, true);
 
-  assert.equal(resolveAvailableGraphicsMode('voxel_3d'), 'pixel_2d');
+  assert.equal(resolveAvailableGraphicsMode('voxel_3d'), 'voxel_3d');
   assert.equal(resolveAvailableGraphicsMode('normal_canvas'), 'normal_canvas');
 
   const sanitized = sanitizeGraphicsPreferences({
@@ -453,16 +488,70 @@ test('graphics mode registry defaults to pixel_2d, blocks unavailable voxel_3d, 
     jetsOverride: 'normal_canvas',
     buildingsOverride: 'voxel_3d',
   });
-  assert.equal(sanitized.mode, 'pixel_2d');
+  assert.equal(sanitized.mode, 'voxel_3d');
   assert.equal(sanitized.jetsOverride, 'normal_canvas');
-  assert.equal(sanitized.buildingsOverride, null);
+  assert.equal(sanitized.buildingsOverride, 'voxel_3d');
   assert.equal(getEffectiveJetGraphicsMode(sanitized), 'normal_canvas');
-  assert.equal(getEffectiveBuildingGraphicsMode(sanitized), 'pixel_2d');
+  assert.equal(getEffectiveBuildingGraphicsMode(sanitized), 'voxel_3d');
 
   assert.equal(resolveEntityRenderer('pixel_2d').id, 'pixel_2d');
   assert.equal(resolveEntityRenderer('normal_canvas').id, 'normal_canvas');
-  assert.equal(resolveEntityRenderer('voxel_3d').id, 'pixel_2d');
+  assert.equal(resolveEntityRenderer('voxel_3d').id, 'voxel_3d');
   assert.ok(typeof ENTITY_RENDERERS.voxel_3d.drawAircraft === 'function');
+});
+
+test('CameraController 2.5D isometric projection round-trips world and screen coordinates across arbitrary yaw & pitch', () => {
+  const cam = new CameraController();
+  cam.setIsometric(true);
+  cam.snapTo({ x: 1024, y: 1024, zoom: 0.75 });
+  const vw = 1280;
+  const vh = 720;
+
+  const samplePoints = [
+    { x: 1024, y: 1024 },
+    { x: 256, y: 512 },
+    { x: 1850, y: 1420 },
+    { x: 400, y: 1700 },
+  ];
+
+  // Test multiple yaw angles & pitch angles including clamp extremes
+  for (const yaw of [0, 45, 90, 135, 217, 315]) {
+    for (const pitch of [25, 35.264, 65]) {
+      cam.resetOrientation();
+      cam.yawDeg = yaw;
+      cam.targetYawDeg = yaw;
+      cam.pitchDeg = pitch;
+      cam.targetPitchDeg = pitch;
+      for (const pt of samplePoints) {
+        const screen = cam.worldToScreen(pt.x, pt.y, vw, vh);
+        const back = cam.screenToWorld(screen.x, screen.y, vw, vh);
+        assert.ok(Math.abs(back.x - pt.x) < 1e-4, `x mismatch yaw=${yaw} pitch=${pitch}: ${back.x} vs ${pt.x}`);
+        assert.ok(Math.abs(back.y - pt.y) < 1e-4, `y mismatch yaw=${yaw} pitch=${pitch}: ${back.y} vs ${pt.y}`);
+      }
+    }
+  }
+
+  // Verify pitch clamping to [25, 65]
+  cam.rotateBy(0, 99);
+  assert.equal(cam.pitchDeg, 65);
+  assert.equal(cam.targetPitchDeg, 65);
+  cam.rotateBy(0, -99);
+  assert.equal(cam.pitchDeg, 25);
+  assert.equal(cam.targetPitchDeg, 25);
+
+  // Verify rotateStep45 and resetOrientation (default is north-facing yaw=0, top-most pitch=65)
+  cam.resetOrientation();
+  assert.equal(cam.targetYawDeg, 0);
+  assert.equal(cam.targetPitchDeg, 65);
+  cam.rotateStep45(1);
+  assert.equal(cam.targetYawDeg, 45);
+  cam.rotateStep45(-1);
+  assert.equal(cam.targetYawDeg, 0);
+  cam.rotateStep45(-1);
+  assert.equal(cam.targetYawDeg, 315);
+  cam.resetOrientation();
+  assert.equal(cam.targetYawDeg, 0);
+  assert.equal(cam.targetPitchDeg, 65);
 });
 
 test('green-mask team recoloring preserves non-green pixels and luminance-blends green mask pixels', () => {
@@ -1519,9 +1608,24 @@ test('Barracks trains 10-dot infantry and Naval Yard requires coastline & launch
       engine.attemptPlaceBorderLine('player-1', coastalSub2.data.id, i, coastalSub2.data.borderLines[i].centroid, 96);
     }
   }
-  const yardPt = coastalSub2.building
-    ? { x: coastalSub2.building.x + 34, y: coastalSub2.building.y }
-    : coastalSub2.data.centroid;
+  const findClearStructSite = (
+    sub: ReturnType<GameEngine['getAllSubSectors']>[number],
+    type: 'barracks' | 'naval-yard',
+  ) => {
+    const base = sub.building ?? sub.data.centroid;
+    for (let r = 0; r <= 120; r += 10) {
+      const steps = r === 0 ? 1 : 16;
+      for (let i = 0; i < steps; i++) {
+        const ang = (i / steps) * Math.PI * 2;
+        const pt = { x: base.x + Math.cos(ang) * r, y: base.y + Math.sin(ang) * r };
+        if (pointInPolygon(pt, sub.data.polygon) && engine.canPlaceStructureAt('player-1', type, pt).valid) {
+          return pt;
+        }
+      }
+    }
+    return sub.data.centroid;
+  };
+  const yardPt = findClearStructSite(coastalSub2, 'naval-yard');
   assert.equal(engine.buildStructureAt('player-1', 'naval-yard', yardPt), true);
   assert.equal(engine.produceNavalUnit('transporter', 'player-1'), true);
   assert.equal(engine.produceNavalUnit('carrier', 'player-1'), true);
@@ -1613,7 +1717,7 @@ test('MP CommandRegistry, SectorRoomEngine combined-arms, fresh seed on launch, 
   const engine = manager.getOrCreateRoomEngine(code);
   const delta0 = engine.buildStateDelta();
   const world = generateWorld('balanced-theatre', 'tactical', launched.body.room!.worldSeed);
-  const firstSub = world.chunks[0].subSectors.find((s) => !s.building)!;
+  const firstSub = world.chunks.flatMap((c) => c.subSectors).find((s) => !s.building)!;
   for (let i = 0; i < firstSub.borderLines.length; i++) {
     engine.applyCommand({
       id: `cap-${i}`,
@@ -1663,5 +1767,556 @@ test('MP CommandRegistry, SectorRoomEngine combined-arms, fresh seed on launch, 
   });
   assert.equal(cmdRes.accepted, true, cmdRes.error);
 });
+
+test('GroundGenerator produces deterministic, varied biome tiles per seed and differs across seeds', () => {
+  const g1 = buildGroundBiomeGrid(123456, 0, 0, 512, 512, 64);
+  const g2 = buildGroundBiomeGrid(123456, 0, 0, 512, 512, 64);
+  const g3 = buildGroundBiomeGrid(987654, 0, 0, 512, 512, 64);
+
+  assert.deepEqual(g1, g2, 'Same seed must produce identical biome grid');
+  assert.notDeepEqual(g1, g3, 'Different seeds must produce varied terrain');
+
+  const distinct = new Set<string>();
+  for (let y = 0; y < 1024; y += 64) {
+    for (let x = 0; x < 1024; x += 64) {
+      distinct.add(sampleGroundTileId(123456, x, y));
+    }
+  }
+  assert.ok(distinct.size >= 3, `Expected varied natural ground tiles, got: ${[...distinct].join(', ')}`);
+});
+
+test('ObstaclePlacer excludes mountains on small islands, enforces coastline inset & clearance, and syncs SP/MP deterministically', () => {
+  // Small island well below mountain minIslandArea (90x90 = 8100 px2)
+  const smallIsland = [
+    { x: 100, y: 100 },
+    { x: 190, y: 100 },
+    { x: 190, y: 190 },
+    { x: 100, y: 190 },
+  ];
+  const smallProps = placeRegionProps(
+    424242,
+    { minX: 0, minY: 0, maxX: 512, maxY: 512, width: 512, height: 512 },
+    [
+      {
+        outline: smallIsland,
+        bounds: { minX: 100, minY: 100, maxX: 190, maxY: 190, width: 90, height: 90 },
+      },
+    ],
+    [],
+    'sectorDrop',
+  );
+  assert.equal(
+    smallProps.filter((p) => p.category === 'mountain').length,
+    0,
+    'Small islands must never spawn mountains',
+  );
+
+  // Large square island to verify coastline inset and anti-clumping clearance
+  const largeIsland = [
+    { x: 100, y: 100 },
+    { x: 700, y: 100 },
+    { x: 700, y: 700 },
+    { x: 100, y: 700 },
+  ];
+  const largeProps = placeRegionProps(
+    424242,
+    { minX: 0, minY: 0, maxX: 800, maxY: 800, width: 800, height: 800 },
+    [
+      {
+        outline: largeIsland,
+        bounds: { minX: 100, minY: 100, maxX: 700, maxY: 700, width: 600, height: 600 },
+      },
+    ],
+    [],
+    'sectorDrop',
+  );
+  const solids = largeProps.filter((p) => p.collidable);
+  assert.ok(solids.length > 0, 'Large island should spawn solid obstacles');
+  for (const s of solids) {
+    const edgeDist = distanceToPolygonEdge(s.x, s.y, largeIsland);
+    assert.ok(
+      edgeDist >= s.collisionRadius - 0.5,
+      `Solid obstacle ${s.id} must stay inset from coastline (got ${edgeDist.toFixed(1)}, need >= ${s.collisionRadius})`,
+    );
+  }
+  for (let i = 0; i < solids.length; i++) {
+    for (let j = i + 1; j < solids.length; j++) {
+      const a = solids[i];
+      const b = solids[j];
+      const minSpacing = Math.max(
+        a.clearanceRadius + b.collisionRadius,
+        b.clearanceRadius + a.collisionRadius,
+      );
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      assert.ok(
+        d + 0.01 >= minSpacing,
+        `Obstacles ${a.id} and ${b.id} clumped (${d.toFixed(1)} < ${minSpacing})`,
+      );
+    }
+  }
+
+  // Deterministic SP GameEngine vs MP SectorRoomEngine sync
+  const now = Date.now();
+  const roomState: SectorRoomState = {
+    code: 'SYNC01',
+    roomName: 'SYNC',
+    isPrivate: false,
+    hostSlot: 'slot-1',
+    hostClientId: 'host',
+    status: 'playing',
+    mode: 'tactical',
+    mapId: 'balanced-theatre',
+    worldSeed: 551122,
+    matchDurationSec: 300,
+    slots: {
+      'slot-1': {
+        slot: 'slot-1',
+        type: 'human',
+        name: 'ALPHA',
+        colorHex: '#FACC15',
+        difficulty: 'medium',
+        ready: true,
+        connected: true,
+        lastSeenAt: now,
+        clientId: 'host',
+      },
+      'slot-2': {
+        slot: 'slot-2',
+        type: 'ai',
+        name: 'BRAVO',
+        colorHex: '#38BDF8',
+        difficulty: 'medium',
+        ready: true,
+        connected: true,
+        lastSeenAt: now,
+      },
+      'slot-3': null,
+      'slot-4': null,
+    },
+    createdAt: now,
+    updatedAt: now,
+  };
+  const spEngine = new GameEngine(makeTestConfig(551122));
+  const mpEngine = new SectorRoomEngine('SYNC01', roomState);
+  assert.deepEqual(
+    spEngine.getObstacleGrid().obstacles,
+    mpEngine.getObstacleGrid().obstacles,
+    'GameEngine and SectorRoomEngine must share 100% identical solid obstacles for a seed',
+  );
+  assert.deepEqual(
+    buildSectorDropSolidObstacles(generateWorld('balanced-theatre', 'tactical', 551122)),
+    spEngine.getObstacleGrid().obstacles,
+  );
+});
+
+test('ObstacleSpatialGrid pushes units out, steers smoothly, and blocks building placement over rocks/mountains in SP and MP', () => {
+  const mountain = { id: 'forest_mountain_peak', kind: 'mountain' as const, x: 200, y: 200, collisionRadius: 28 };
+  const tree = { id: 'forest_pine_tall', kind: 'tree' as const, x: 320, y: 200, collisionRadius: 10 };
+  const grid = new ObstacleSpatialGrid([mountain, tree]);
+
+  // Unit inside mountain gets pushed outside collision radius + unit radius
+  const entity = { x: 204, y: 200 };
+  const collided = grid.resolveCircle(entity, 9);
+  assert.equal(collided, true);
+  assert.ok(Math.hypot(entity.x - mountain.x, entity.y - mountain.y) >= 28 + 9 - 1e-3);
+
+  // Approaching obstacle dead-on produces non-zero steering repulsion
+  const steer = grid.computeSteeringRepulsion(155, 200, 9, 1, 0);
+  assert.ok(Math.hypot(steer.x, steer.y) > 0.01);
+
+  // Mountains block buildings; trees do NOT block buildings
+  assert.ok(grid.overlapsBlockingObstacle(200, 200, ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.barracks));
+  assert.equal(grid.overlapsBlockingObstacle(320, 200, ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.barracks), null);
+
+  // Verify GameEngine & SectorRoomEngine reject building directly on a mountain/rock obstacle
+  const spEngine = new GameEngine(makeTestConfig(667788));
+  spEngine.startMatch();
+  spEngine.grantRequisitionForTest('player-1', 1000);
+  const blocker = spEngine
+    .getObstacleGrid()
+    .obstacles.find((o) => o.kind === 'mountain' || o.kind === 'rock');
+  assert.ok(blocker, 'Expected at least one mountain or rock obstacle in Sector Drop world');
+  const targetSub = spEngine.findSubSectorAt({ x: blocker!.x, y: blocker!.y });
+  if (targetSub) {
+    for (let i = 0; i < targetSub.data.borderLines.length; i++) {
+      spEngine.attemptPlaceBorderLine('player-1', targetSub.data.id, i, targetSub.data.borderLines[i].centroid, 100);
+    }
+    assert.equal(
+      spEngine.canPlaceStructureAt('player-1', 'barracks', { x: blocker!.x, y: blocker!.y }).valid,
+      false,
+      'GameEngine must block barracks placement on a mountain/rock',
+    );
+    assert.equal(
+      spEngine.buildStructureAt('player-1', 'barracks', { x: blocker!.x, y: blocker!.y }),
+      false,
+    );
+
+    const now = Date.now();
+    const mpRoom: SectorRoomState = {
+      code: 'BLK001',
+      roomName: 'BLOCK TEST',
+      isPrivate: false,
+      hostSlot: 'slot-1',
+      hostClientId: 'host',
+      status: 'playing',
+      mode: 'tactical',
+      mapId: 'balanced-theatre',
+      worldSeed: 667788,
+      matchDurationSec: 300,
+      slots: {
+        'slot-1': {
+          slot: 'slot-1',
+          type: 'human',
+          name: 'ALPHA',
+          colorHex: '#FACC15',
+          difficulty: 'medium',
+          ready: true,
+          connected: true,
+          lastSeenAt: now,
+          clientId: 'host',
+        },
+        'slot-2': {
+          slot: 'slot-2',
+          type: 'ai',
+          name: 'BRAVO',
+          colorHex: '#38BDF8',
+          difficulty: 'medium',
+          ready: true,
+          connected: true,
+          lastSeenAt: now,
+        },
+        'slot-3': null,
+        'slot-4': null,
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const mpEngine = new SectorRoomEngine('BLK001', mpRoom);
+    for (let i = 0; i < targetSub.data.borderLines.length; i++) {
+      mpEngine.applyCommand({
+        id: `cap-${i}`,
+        roomCode: 'BLK001',
+        senderSlot: 'slot-1',
+        type: 'PLACE_LINE',
+        payload: { subSectorId: targetSub.data.id, segmentId: i, accuracyTier: 'PERFECT', accuracyPct: 98 },
+        timestamp: now,
+      });
+    }
+    for (let i = 0; i < 40; i++) mpEngine.stepTick(0.25);
+    const rejected = mpEngine.applyCommand({
+      id: 'blk-build',
+      roomCode: 'BLK001',
+      senderSlot: 'slot-1',
+      type: 'BUILD_STRUCTURE',
+      payload: { structureType: 'barracks', x: blocker!.x, y: blocker!.y },
+      timestamp: now,
+    });
+    assert.equal(rejected.accepted, false, 'SectorRoomEngine must reject building on a mountain/rock');
+  }
+});
+
+test('NavGrid bitmasks, building refcount, and Pathfinder 8-dir A* with no corner cutting and FIFO budget', () => {
+  const grid = new NavGrid(320, 320, 16);
+  const island = [
+    { x: 32, y: 32 },
+    { x: 288, y: 32 },
+    { x: 288, y: 288 },
+    { x: 32, y: 288 },
+  ];
+  const seaRock = { id: 'sr-1', x: 8, y: 8, collisionRadius: 12, assetId: 'water_sea_rock' };
+  const mountain = {
+    id: 'm-1',
+    x: 160,
+    y: 160,
+    collisionRadius: 24,
+    kind: 'mountain' as const,
+    assetId: 'forest_mountain',
+  };
+  grid.bakeStaticTerrain([island], [mountain], [seaRock]);
+
+  // Verify static layer bitmasks
+  assert.equal((grid.getFlags(10, 10) & NAV_FLAGS.LAND_WALKABLE) === 0, true, 'Mountain cell must be blocked');
+  assert.equal(grid.isLandWalkable(4, 4), true, 'Open interior island cell must be walkable');
+  assert.equal(grid.isWaterNavigable(19, 10), true, 'Open ocean cell must be navigable');
+  assert.equal(grid.isWaterNavigable(0, 0), false, 'Sea rock cell must be blocked');
+  assert.equal(grid.isCoastalDock(1, 5), true, 'Water cell adjacent to land must be flagged COASTAL_DOCK');
+
+  // Building refcount: two overlapping blocks, remove one => still blocked; remove second => clear
+  grid.setFootprintBlocked(96, 96, 18, true);
+  grid.setFootprintBlocked(104, 96, 18, true);
+  assert.equal(grid.isLandWalkable(6, 6), false);
+  grid.setFootprintBlocked(96, 96, 18, false);
+  assert.equal(grid.isLandWalkable(6, 6), false, 'Overlapping neighbor block must keep cell blocked');
+  grid.setFootprintBlocked(104, 96, 18, false);
+  assert.equal(grid.isLandWalkable(6, 6), true, 'Cell must unblock once refcount reaches 0');
+
+  // A* pathfinding routes around mountain and never steps onto non-walkable cells
+  const pf = new Pathfinder(grid);
+  const path = pf.findLandPath({ x: 80, y: 160 }, { x: 240, y: 160 });
+  assert.ok(path.length >= 2, 'Path around mountain must bend through intermediate waypoint(s)');
+  assert.equal(pf.hasClearLineOfSight({ x: 80, y: 160 }, path[0], 'land'), true);
+  for (let i = 1; i < path.length; i++) {
+    assert.equal(pf.hasClearLineOfSight(path[i - 1], path[i], 'land'), true);
+  }
+
+  // Diagonal corner-cutting prevention test on a 2x2 diagonal pinch
+  const pinch = new NavGrid(64, 64, 16);
+  pinch.cells.fill(NAV_FLAGS.LAND_WALKABLE);
+  pinch.cells[pinch.index(1, 0)] = NAV_FLAGS.NONE;
+  pinch.cells[pinch.index(0, 1)] = NAV_FLAGS.NONE;
+  const pinchPf = new Pathfinder(pinch);
+  assert.equal(
+    pinchPf.hasClearLineOfSight({ x: 8, y: 8 }, { x: 24, y: 24 }, 'land'),
+    false,
+    'Diagonal pinch must forbid corner-cutting LOS',
+  );
+
+  // Blocked destination snaps cleanly via BFS spiral
+  const snappedPath = pf.findLandPath({ x: 64, y: 64 }, { x: 160, y: 160 });
+  const endPt = snappedPath[snappedPath.length - 1];
+  assert.equal(grid.isWorldPointTraversable(endPt.x, endPt.y, 'land'), true);
+
+  // Circle-vs-building hard resolution (both circle and AABB)
+  const unitPos = { x: 100, y: 100 };
+  const hitAabb = resolveCircleAgainstBuildings(unitPos, 8, [
+    { id: 'b-aabb', x: 100, y: 100, radius: 18, isAabb: true, halfW: 16, halfH: 12 },
+  ]);
+  assert.equal(hitAabb, true);
+  assert.ok(Math.abs(unitPos.x - 100) >= 24 - 1e-3 || Math.abs(unitPos.y - 100) >= 20 - 1e-3);
+
+  // FIFO budget throttling caps synchronous searches per tick
+  pf.clear();
+  pf.beginTick();
+  const requested = NAVIGATION_CONFIG.maxPathSearchesPerTick + 6;
+  for (let i = 0; i < requested; i++) {
+    pf.requestPath(`e-${i}`, { x: 64, y: 64 }, { x: 240, y: 240 }, 'land', 1);
+  }
+  pf.beginTick();
+  const pAfter = pf.requestPath(`e-${requested - 1}`, { x: 64, y: 64 }, { x: 240, y: 240 }, 'land', 1);
+  assert.ok(pAfter.length >= 1);
+});
+
+test('SP GameEngine and MP SectorRoomEngine produce byte-identical NavGrid bitmasks and safe spawns', () => {
+  const seed = 551199;
+  const spConfig: MatchConfig = {
+    mapId: 'balanced-theatre',
+    mode: 'tactical',
+    worldSeed: seed,
+    matchDurationSec: 600,
+    themeId: 'midnight-tac',
+    roster: [
+      { id: 'slot-1', name: 'P1', type: 'human', colorHex: '#22D3EE', difficulty: 'medium' },
+      { id: 'slot-2', name: 'AI', type: 'ai', colorHex: '#F97316', difficulty: 'medium' },
+    ],
+  };
+  const sp = new GameEngine(spConfig);
+
+  const now = Date.now();
+  const mp = new SectorRoomEngine('NAV001', {
+    code: 'NAV001',
+    status: 'playing',
+    mapId: 'balanced-theatre',
+    mode: 'tactical',
+    worldSeed: seed,
+    matchDurationSec: 600,
+    hostClientId: 'h1',
+    hostSlot: 'slot-1',
+    slots: {
+      'slot-1': {
+        slotId: 'slot-1',
+        type: 'human',
+        clientId: 'h1',
+        name: 'P1',
+        colorHex: '#22D3EE',
+        difficulty: 'medium',
+        ready: true,
+        connected: true,
+        lastSeenAt: now,
+      },
+      'slot-2': {
+        slotId: 'slot-2',
+        type: 'ai',
+        clientId: null,
+        name: 'AI',
+        colorHex: '#F97316',
+        difficulty: 'medium',
+        ready: true,
+        connected: true,
+        lastSeenAt: now,
+      },
+      'slot-3': null,
+      'slot-4': null,
+    },
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const spGrid = sp.getNavGrid();
+  const mpGrid = mp.getNavGrid();
+  assert.equal(spGrid.cols, mpGrid.cols);
+  assert.equal(spGrid.rows, mpGrid.rows);
+  assert.deepEqual(
+    Array.from(spGrid.cells),
+    Array.from(mpGrid.cells),
+    'SP and MP NavGrid bitmasks must be byte-for-byte identical for the same seed',
+  );
+
+  // Verify safe Barracks & Naval Yard spawns land cleanly on walkable/navigable cells
+  const landCell = spGrid.findNearestClearWorldPoint(1024, 1024, 'land');
+  const safeLandSpawn = spGrid.findSafeBarracksSpawn(landCell.x, landCell.y, 0);
+  assert.equal(spGrid.isWorldPointTraversable(safeLandSpawn.x, safeLandSpawn.y, 'land'), true);
+
+  const seaCell = spGrid.findNearestClearWorldPoint(200, 200, 'water');
+  const safeSeaSpawn = spGrid.findSafeNavalSpawn(seaCell.x, seaCell.y, []);
+  assert.equal(spGrid.isWorldPointTraversable(safeSeaSpawn.x, safeSeaSpawn.y, 'water'), true);
+
+  // Verify smart Transporter beach docking routes to a COASTAL_DOCK cell and unloads onto LAND_WALKABLE
+  const dockRes = sp.getPathfinder().findCoastalDockPath(safeSeaSpawn, landCell);
+  assert.equal(spGrid.isWorldPointTraversable(dockRes.dockPoint.x, dockRes.dockPoint.y, 'dock'), true);
+  assert.ok(dockRes.waypoints.length >= 1);
+  const unloadPt = spGrid.findAdjacentBeachLandingPoint(dockRes.dockPoint);
+  assert.equal(spGrid.isWorldPointTraversable(unloadPt.x, unloadPt.y, 'land'), true);
+});
+
+test('SqliteRoomRepository persists rooms & match stats across reopen and wires via RoomRepositoryFactory', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sectordrop-sqlite-'));
+  const dbPath = path.join(tempDir, 'nested', 'sectordrop.db');
+
+  try {
+    const repo1 = new SqliteRoomRepository(dbPath);
+    assert.equal(repo1.providerName, 'sqlite');
+    assert.equal(repo1.isHealthy(), true);
+
+    const now = Date.now();
+    const roomA: SectorRoomState = {
+      code: 'SQL101',
+      roomName: 'ALPHA PERSIST',
+      isPrivate: false,
+      hostSlot: 'slot-1',
+      hostClientId: 'host-1',
+      status: 'lobby',
+      mode: 'tactical',
+      mapId: 'balanced-theatre',
+      worldSeed: 778899,
+      matchDurationSec: 300,
+      slots: {
+        'slot-1': {
+          slot: 'slot-1',
+          type: 'human',
+          name: 'ALPHA',
+          colorHex: '#FACC15',
+          difficulty: 'medium',
+          ready: true,
+          connected: true,
+          lastSeenAt: now,
+          clientId: 'host-1',
+        },
+        'slot-2': null,
+        'slot-3': null,
+        'slot-4': null,
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const staleRoom: SectorRoomState = {
+      ...roomA,
+      code: 'OLD999',
+      roomName: 'EXPIRED LOBBY',
+      updatedAt: now - 3 * 60 * 60 * 1000,
+    };
+
+    await repo1.saveRoom(roomA);
+    await repo1.saveRoom(staleRoom);
+    await repo1.recordMatchStats({
+      matchId: 'match-sql-1',
+      roomCode: 'SQL101',
+      mapId: 'balanced-theatre',
+      mode: 'tactical',
+      winnerSlot: 'slot-1',
+      durationSeconds: 185,
+      totalTicks: 1850,
+      participants: [
+        { slot: 'slot-1', name: 'ALPHA', colorHex: '#FACC15', type: 'human', score: 920 },
+      ],
+      finishedAt: now,
+    });
+    repo1.close();
+
+    // Reopen fresh instance on same SQLite file to verify durable disk persistence
+    const repo2 = new SqliteRoomRepository(dbPath);
+    const loadedA = await repo2.getRoom('sql101');
+    assert.ok(loadedA);
+    assert.equal(loadedA.roomName, 'ALPHA PERSIST');
+    assert.equal(loadedA.worldSeed, 778899);
+
+    const activeList = await repo2.listRooms(true);
+    assert.deepEqual(
+      activeList.map((r) => r.code),
+      ['SQL101'],
+      'Stale >2h rooms must be pruned while active SQL101 persists',
+    );
+
+    const stats = await repo2.getRecentMatchStats(5);
+    assert.equal(stats.length, 1);
+    assert.equal(stats[0].matchId, 'match-sql-1');
+    assert.equal(stats[0].winnerSlot, 'slot-1');
+
+    await repo2.deleteRoom('SQL101');
+    assert.equal(await repo2.getRoom('SQL101'), null);
+    repo2.close();
+
+    // Verify RoomRepositoryFactory prioritizes SQLITE_DB_PATH
+    const factoryRepo = RoomRepositoryFactory.createFromEnv({
+      SQLITE_DB_PATH: dbPath,
+      POSTGRES_URL: 'postgres://ignored',
+    });
+    assert.ok(factoryRepo instanceof CompositeCachedRoomRepository);
+    assert.equal(factoryRepo.getBackingProviderName(), 'sqlite');
+    factoryRepo.close?.();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('buildVoxelTerrainTilePlacements clips inside island polygons and samples all 6 Forest Terrain GLB types', () => {
+  const island = [
+    { x: 100, y: 100 },
+    { x: 900, y: 100 },
+    { x: 900, y: 900 },
+    { x: 100, y: 900 },
+  ];
+  const placements = buildVoxelTerrainTilePlacements(
+    {
+      seed: 408219,
+      landmasses: [
+        {
+          outline: island,
+          bounds: { minX: 100, minY: 100, maxX: 900, maxY: 900, width: 800, height: 800 },
+        },
+      ],
+    },
+    36,
+  );
+  assert.ok(placements.length > 200, 'Should cover interior of island landmass');
+
+  const seenTileIds = new Set<string>();
+  const inset = 36 * 0.42;
+  for (const tile of placements) {
+    seenTileIds.add(tile.tileId);
+    assert.equal(pointInPolygon({ x: tile.x - inset, y: tile.y - inset }, island), true);
+    assert.equal(pointInPolygon({ x: tile.x + inset, y: tile.y + inset }, island), true);
+  }
+  assert.ok(
+    seenTileIds.size >= 4,
+    `Expected diverse Forest Terrain GLB tiles in voxel_3d, got: ${[...seenTileIds].join(', ')}`,
+  );
+  for (const id of seenTileIds) {
+    assert.ok(
+      (ENVIRONMENT_CONFIG.terrainIds as readonly string[]).includes(id),
+      `Unexpected terrain tile id: ${id}`,
+    );
+  }
+});
+
 
 

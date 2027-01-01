@@ -1,4 +1,5 @@
 import { getNavalUnitType, type NavalUnitId } from '@/src/config/navalUnits';
+import { NAVIGATION_CONFIG } from '@/src/config/navigationConfig';
 import { applyDamageToTarget } from './combatMath';
 import {
   computeWaterWaypoints,
@@ -7,6 +8,9 @@ import {
   findNearestOpenWaterPoint,
   isPointInAnyLandmass,
 } from './combatSystem';
+import type { WaterObstacle } from './environment/ObstaclePlacer';
+import type { NavGrid } from './navigation/NavGrid';
+import type { Pathfinder } from './navigation/Pathfinder';
 import type {
   AirUnit,
   ChunkRuntimeState,
@@ -16,6 +20,22 @@ import type {
   Point,
   SubSectorRuntimeState,
 } from './types';
+
+function hitsWaterObstacle(
+  pt: Point,
+  waterObstacles?: readonly WaterObstacle[],
+  shipRadius = 10,
+): boolean {
+  if (!waterObstacles || waterObstacles.length === 0) return false;
+  for (let i = 0; i < waterObstacles.length; i++) {
+    const o = waterObstacles[i];
+    const minDist = o.collisionRadius + shipRadius;
+    const dx = pt.x - o.x;
+    const dy = pt.y - o.y;
+    if (dx * dx + dy * dy < minDist * minDist) return true;
+  }
+  return false;
+}
 
 export interface NavalCombatCallbacks {
   onDamageSubSector: (
@@ -90,19 +110,29 @@ export class NavalUnitController {
     yardId: string;
     spawnPt: Point;
     chunks: ChunkRuntimeState[];
+    navGrid?: NavGrid;
   }): NavalUnit {
     const spec = getNavalUnitType(params.unitId);
-    const openPt = findNearestOpenWaterPoint(params.spawnPt, params.chunks);
-    // Offset slightly if another ship is parked on the exact spawn coordinate
-    let finalPt = openPt;
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const occupied = this.ships.some(
-        (s) => Math.hypot(s.x - finalPt.x, s.y - finalPt.y) < 26,
+    let finalPt: Point;
+    if (params.navGrid) {
+      finalPt = params.navGrid.findSafeNavalSpawn(
+        params.spawnPt.x,
+        params.spawnPt.y,
+        this.ships,
+        NAVIGATION_CONFIG.navalSeparationRadiusPx,
       );
-      if (!occupied) break;
-      const ang = (attempt / 8) * Math.PI * 2;
-      const cand = { x: openPt.x + Math.cos(ang) * 32, y: openPt.y + Math.sin(ang) * 32 };
-      finalPt = findNearestOpenWaterPoint(cand, params.chunks);
+    } else {
+      const openPt = findNearestOpenWaterPoint(params.spawnPt, params.chunks);
+      finalPt = openPt;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const occupied = this.ships.some(
+          (s) => Math.hypot(s.x - finalPt.x, s.y - finalPt.y) < 26,
+        );
+        if (!occupied) break;
+        const ang = (attempt / 8) * Math.PI * 2;
+        const cand = { x: openPt.x + Math.cos(ang) * 32, y: openPt.y + Math.sin(ang) * 32 };
+        finalPt = findNearestOpenWaterPoint(cand, params.chunks);
+      }
     }
 
     const ship: NavalUnit = {
@@ -135,18 +165,27 @@ export class NavalUnitController {
     ownerId: string,
     target: NavalTargetRef,
     chunks: ChunkRuntimeState[],
+    pathfinder?: Pathfinder,
   ): boolean {
     const ship = this.ships.find((s) => s.id === shipId && s.ownerId === ownerId);
     if (!ship) return false;
     ship.target = target;
     ship.state = target.kind === 'beach' ? 'UNLOADING' : 'MOVING';
 
-    if (target.kind === 'point' || target.kind === 'beach') {
-      ship.waypoints = computeWaterWaypoints({ x: ship.x, y: ship.y }, target, chunks);
+    if (target.kind === 'beach') {
+      ship.waypoints = pathfinder
+        ? pathfinder.findCoastalDockPath({ x: ship.x, y: ship.y }, target).waypoints
+        : computeWaterWaypoints({ x: ship.x, y: ship.y }, target, chunks);
+    } else if (target.kind === 'point') {
+      ship.waypoints = pathfinder
+        ? pathfinder.findWaterPath({ x: ship.x, y: ship.y }, target)
+        : computeWaterWaypoints({ x: ship.x, y: ship.y }, target, chunks);
     } else if (target.kind === 'ship') {
       const enemy = this.ships.find((s) => s.id === target.shipId);
       ship.waypoints = enemy
-        ? computeWaterWaypoints({ x: ship.x, y: ship.y }, { x: enemy.x, y: enemy.y }, chunks)
+        ? pathfinder
+          ? pathfinder.findWaterPath({ x: ship.x, y: ship.y }, { x: enemy.x, y: enemy.y })
+          : computeWaterWaypoints({ x: ship.x, y: ship.y }, { x: enemy.x, y: enemy.y }, chunks)
         : [];
     } else {
       ship.waypoints = [];
@@ -180,11 +219,14 @@ export class NavalUnitController {
     landmassId: string,
     chunks: ChunkRuntimeState[],
     squads: GroundUnit[],
+    navGrid?: NavGrid,
   ): string[] {
     if (ship.embarkedSquadIds.length === 0) return [];
     const lm = findLandmassById(landmassId, chunks);
     if (!lm) return [];
-    const landingPt = findNearestCoastPointOnLandmass(lm, { x: ship.x, y: ship.y });
+    const landingPt = navGrid
+      ? navGrid.findAdjacentBeachLandingPoint({ x: ship.x, y: ship.y }, lm.outline)
+      : findNearestCoastPointOnLandmass(lm, { x: ship.x, y: ship.y });
     const unloadedIds: string[] = [];
 
     ship.embarkedSquadIds.forEach((sqId, idx) => {
@@ -194,8 +236,15 @@ export class NavalUnitController {
       sq.embarkedShipId = null;
       sq.landmassId = landmassId;
       sq.target = null;
-      sq.x = landingPt.x + (idx % 2 === 0 ? -8 : 8);
-      sq.y = landingPt.y + (idx >= 2 ? 8 : -4);
+      const ox = landingPt.x + (idx % 2 === 0 ? -8 : 8);
+      const oy = landingPt.y + (idx >= 2 ? 8 : -4);
+      if (navGrid && navGrid.isWorldPointTraversable(ox, oy, 'land')) {
+        sq.x = ox;
+        sq.y = oy;
+      } else {
+        sq.x = landingPt.x;
+        sq.y = landingPt.y;
+      }
       unloadedIds.push(sqId);
     });
     ship.embarkedSquadIds = [];
@@ -210,7 +259,11 @@ export class NavalUnitController {
     jets: AirUnit[],
     squads: GroundUnit[],
     callbacks: NavalCombatCallbacks,
+    pathfinder?: Pathfinder,
+    waterObstacles?: readonly WaterObstacle[],
   ) {
+    const navGrid = pathfinder?.getGrid();
+    const arrivalPx = NAVIGATION_CONFIG.waypointArrivalPx.naval;
     for (let i = this.ships.length - 1; i >= 0; i--) {
       const ship = this.ships[i];
       if (!ship) continue;
@@ -348,7 +401,13 @@ export class NavalUnitController {
         const distToCoast = Math.hypot(coastPt.x - ship.x, coastPt.y - ship.y);
 
         if (distToCoast <= Math.max(46, spec.unloadCoastDistancePx + 14) || distToGoal <= 24) {
-          const unloaded = this.unloadSquadsAtBeach(ship, ship.target.landmassId, chunks, squads);
+          const unloaded = this.unloadSquadsAtBeach(
+            ship,
+            ship.target.landmassId,
+            chunks,
+            squads,
+            navGrid,
+          );
           if (unloaded.length > 0) {
             callbacks.onSquadsUnloaded?.(ship, unloaded, coastPt);
           }
@@ -363,11 +422,16 @@ export class NavalUnitController {
         const d = Math.hypot(combatShipTarget.x - ship.x, combatShipTarget.y - ship.y);
         if (d > spec.navalRangePx * 0.85) {
           if (ship.waypoints.length === 0) {
-            ship.waypoints = computeWaterWaypoints(
-              { x: ship.x, y: ship.y },
-              { x: combatShipTarget.x, y: combatShipTarget.y },
-              chunks,
-            );
+            ship.waypoints = pathfinder
+              ? pathfinder.findWaterPath(
+                  { x: ship.x, y: ship.y },
+                  { x: combatShipTarget.x, y: combatShipTarget.y },
+                )
+              : computeWaterWaypoints(
+                  { x: ship.x, y: ship.y },
+                  { x: combatShipTarget.x, y: combatShipTarget.y },
+                  chunks,
+                );
           }
         } else {
           ship.waypoints = [];
@@ -382,7 +446,7 @@ export class NavalUnitController {
         const dx = wp.x - ship.x;
         const dy = wp.y - ship.y;
         const dist = Math.hypot(dx, dy);
-        if (dist <= 18) {
+        if (dist <= arrivalPx) {
           ship.waypoints.shift();
           if (ship.waypoints.length === 0 && ship.target?.kind === 'point') {
             ship.target = null;
@@ -397,16 +461,58 @@ export class NavalUnitController {
         const step = Math.min(dist, spec.speedPxPerSec * dt);
         const nx = ship.x + Math.cos(ship.angle) * step;
         const ny = ship.y + Math.sin(ship.angle) * step;
-        if (!isPointInAnyLandmass({ x: nx, y: ny }, chunks)) {
+        if (
+          !isPointInAnyLandmass({ x: nx, y: ny }, chunks) &&
+          !hitsWaterObstacle({ x: nx, y: ny }, waterObstacles, 10)
+        ) {
           ship.x = nx;
           ship.y = ny;
         } else {
-          // Re-route cleanly around landmass if turn radius grazed a shore
+          // Re-route cleanly around landmass or sea rock if turn radius grazed an obstacle
           const lastGoal = ship.waypoints[ship.waypoints.length - 1];
-          ship.waypoints = computeWaterWaypoints({ x: ship.x, y: ship.y }, lastGoal, chunks);
+          ship.waypoints = pathfinder
+            ? pathfinder.findWaterPath({ x: ship.x, y: ship.y }, lastGoal)
+            : computeWaterWaypoints({ x: ship.x, y: ship.y }, lastGoal, chunks);
         }
       } else if (ship.state !== 'ENGAGING') {
         ship.state = 'IDLE';
+      }
+    }
+
+    // Gentle ship-to-ship separation keeping fleets cleanly spaced in open water
+    const sepRadius = NAVIGATION_CONFIG.navalSeparationRadiusPx;
+    for (let i = 0; i < this.ships.length; i++) {
+      const a = this.ships[i];
+      if (!a) continue;
+      for (let j = i + 1; j < this.ships.length; j++) {
+        const b = this.ships[j];
+        if (!b) continue;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq >= sepRadius * sepRadius) continue;
+        const d = Math.sqrt(dSq) || 0.01;
+        const push = (sepRadius - d) * 0.25;
+        const nx = dx / d;
+        const ny = dy / d;
+        const ax = a.x - nx * push;
+        const ay = a.y - ny * push;
+        const bx = b.x + nx * push;
+        const by = b.y + ny * push;
+        if (
+          !isPointInAnyLandmass({ x: ax, y: ay }, chunks) &&
+          !hitsWaterObstacle({ x: ax, y: ay }, waterObstacles, 10)
+        ) {
+          a.x = ax;
+          a.y = ay;
+        }
+        if (
+          !isPointInAnyLandmass({ x: bx, y: by }, chunks) &&
+          !hitsWaterObstacle({ x: bx, y: by }, waterObstacles, 10)
+        ) {
+          b.x = bx;
+          b.y = by;
+        }
       }
     }
   }

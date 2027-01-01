@@ -368,13 +368,21 @@ export interface ISectorRoomEngine {
  * Decouples RoomManagerService from underlying storage.
  */
 export interface IRoomRepository {
-  readonly providerName: 'memory' | 'postgres' | 'mongodb' | 'cloudflare-do' | 'hybrid-cache';
+  readonly providerName:
+    | 'memory'
+    | 'sqlite'
+    | 'postgres'
+    | 'mongodb'
+    | 'cloudflare-do'
+    | 'hybrid-cache';
   getRoom(code: string): Promise<SectorRoomState | null>;
   saveRoom(room: SectorRoomState): Promise<void>;
   deleteRoom(code: string): Promise<void>;
   listRooms(lobbyOnly?: boolean): Promise<SectorRoomState[]>;
   recordMatchStats(stats: MatchStatsRecord): Promise<void>;
   getRecentMatchStats(limit?: number): Promise<MatchStatsRecord[]>;
+  isHealthy?(): boolean;
+  close?(): void;
 }
 
 /**

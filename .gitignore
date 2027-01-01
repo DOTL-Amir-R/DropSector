@@ -13,3 +13,9 @@ coverage/
 !.dev.vars.example
 cloudflare-env.d.ts
 
+# Local SQLite database
+data/
+*.db
+*.db-wal
+*.db-shm
+

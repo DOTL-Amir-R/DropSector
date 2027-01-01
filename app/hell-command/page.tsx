@@ -1,4 +1,4 @@
-import { HellCommandClient } from '@/src/components/hellCommand/HellCommandClient';
+import { HellCommandClient } from '@/src/hell-command/components/HellCommandClient';
 
 export default function HellCommandPage() {
   return <HellCommandClient />;

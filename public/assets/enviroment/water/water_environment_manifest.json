@@ -1,0 +1,87 @@
+{
+  "pack": "water",
+  "exportedAt": "2027-01-01T13:01:07.479Z",
+  "terrainNames": [
+    "water_terrain_deep_ocean",
+    "water_terrain_shallow_water"
+  ],
+  "propNames": [
+    "water_sea_rock",
+    "water_nav_buoy",
+    "water_coral_cluster"
+  ],
+  "assets": [
+    {
+      "id": "water_terrain_deep_ocean",
+      "label": "Terrain: Deep Ocean",
+      "kind": "terrain",
+      "glbFile": "water_terrain_deep_ocean.glb",
+      "animations": [
+        "water_calm",
+        "water_choppy"
+      ],
+      "bounds": {
+        "width": 2,
+        "height": 0.33,
+        "depth": 2
+      }
+    },
+    {
+      "id": "water_terrain_shallow_water",
+      "label": "Terrain: Shallow Water",
+      "kind": "terrain",
+      "glbFile": "water_terrain_shallow_water.glb",
+      "animations": [
+        "water_calm",
+        "water_choppy"
+      ],
+      "bounds": {
+        "width": 2,
+        "height": 0.35,
+        "depth": 2
+      }
+    },
+    {
+      "id": "water_sea_rock",
+      "label": "Sea Rock Stack",
+      "kind": "prop",
+      "glbFile": "water_sea_rock.glb",
+      "animations": [
+        "water_calm",
+        "water_choppy"
+      ],
+      "bounds": {
+        "width": 1.35,
+        "height": 1.17,
+        "depth": 1.26
+      }
+    },
+    {
+      "id": "water_nav_buoy",
+      "label": "Naval Channel Buoy",
+      "kind": "prop",
+      "glbFile": "water_nav_buoy.glb",
+      "animations": [
+        "water_calm",
+        "water_choppy"
+      ],
+      "bounds": {
+        "width": 0.525,
+        "height": 0.825,
+        "depth": 0.525
+      }
+    },
+    {
+      "id": "water_coral_cluster",
+      "label": "Coral Reef Cluster",
+      "kind": "prop",
+      "glbFile": "water_coral_cluster.glb",
+      "animations": [],
+      "bounds": {
+        "width": 0.792,
+        "height": 0.36,
+        "depth": 0.648
+      }
+    }
+  ]
+}

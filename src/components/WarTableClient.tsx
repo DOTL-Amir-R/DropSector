@@ -21,6 +21,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  RotateCw,
   Shield,
   Ship,
   Sparkles,
@@ -47,6 +48,7 @@ import type { AbilityId } from '@/src/config/tacticalRegistry';
 import { GROUND_UNIT_LIST } from '@/src/config/units';
 import { CHUNK_LABELS } from '@/src/config/worldConfig';
 import { GameEngine } from '@/src/engine/GameEngine';
+import { environmentBaker } from '@/src/engine/environment/EnvironmentBaker';
 import { networkClient } from '@/src/engine/NetworkClient';
 import { soundEngine } from '@/src/engine/sound';
 import type { MatchSummary, RosterSlot } from '@/src/engine/types';
@@ -76,14 +78,20 @@ function formatCountdown(totalSec: number): string {
 export function WarTableClient() {
   const router = useRouter();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const voxelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const initializedRef = useRef(false);
 
-  // Desktop mouse pan & tray drag tracking
+  // Desktop mouse pan, Ctrl+Drag 3D orbit, & tray drag tracking
   const mousePanRef = useRef<{
     pointerId: number;
     startX: number;
     startY: number;
     button: number;
+  } | null>(null);
+  const rotateDragRef = useRef<{
+    pointerId: number;
+    lastX: number;
+    lastY: number;
   } | null>(null);
   const trayDragPointerRef = useRef<{
     pointerId: number;
@@ -105,9 +113,10 @@ export function WarTableClient() {
   const canvasTouchGestureRef = useRef<'none' | 'pan' | 'pinch'>('none');
   const lastTouchHandledMsRef = useRef(0);
 
-  // Minimal UI-only state for the mobile bottom thumb dock
+  // Minimal UI-only state for the mobile bottom thumb dock & terrain preload gate
   const [mobileTab, setMobileTab] = useState<MobileTabId>('borders');
   const [mobileDockOpen, setMobileDockOpen] = useState(true);
+  const [terrainReady, setTerrainReady] = useState(() => environmentBaker.isReady());
 
   const session = useSyncExternalStore(
     sessionStore.subscribe,
@@ -269,7 +278,23 @@ export function WarTableClient() {
     engine.setTheme(session.config.themeId);
     engine.setGraphics(session.config.graphics);
     engine.setMuted(session.config.muted);
+    if (session.config.graphics.mode === 'voxel_3d' && voxelCanvasRef.current) {
+      engine.attachVoxelCanvas(voxelCanvasRef.current);
+    } else {
+      engine.detachVoxelCanvas();
+    }
   }, [engine, session.config.themeId, session.config.graphics, session.config.muted]);
+
+  useEffect(() => {
+    if (terrainReady) return;
+    let cancelled = false;
+    void environmentBaker.whenReady().then(() => {
+      if (!cancelled) setTerrainReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [terrainReady]);
 
   useEffect(() => {
     const getCanvasRect = () => canvasRef.current?.getBoundingClientRect() ?? null;
@@ -293,6 +318,16 @@ export function WarTableClient() {
         } else {
           engine.handlePointerMove(e.clientX, e.clientY);
         }
+        return;
+      }
+
+      // 1b. Ctrl + Mouse Drag 3D isometric orbit (yaw & pitch)
+      if (rotateDragRef.current && e.pointerId === rotateDragRef.current.pointerId) {
+        const dx = e.clientX - rotateDragRef.current.lastX;
+        const dy = e.clientY - rotateDragRef.current.lastY;
+        rotateDragRef.current.lastX = e.clientX;
+        rotateDragRef.current.lastY = e.clientY;
+        engine.rotateCameraBy(dx * 0.42, dy * 0.28);
         return;
       }
 
@@ -370,6 +405,12 @@ export function WarTableClient() {
         } else if (isTouch) {
           engine.clearPointer();
         }
+        return;
+      }
+
+      // 1b. Finish Ctrl + Mouse Drag 3D orbit
+      if (rotateDragRef.current && e.pointerId === rotateDragRef.current.pointerId) {
+        rotateDragRef.current = null;
         return;
       }
 
@@ -1767,6 +1808,13 @@ export function WarTableClient() {
 
         {/* Interactive 2048×2048 Free Camera & Touch Canvas */}
         <main className="relative min-h-[200px] min-w-0 flex-1 overflow-hidden">
+          {session.config.graphics.mode === 'voxel_3d' && (
+            <canvas
+              ref={voxelCanvasRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 h-full w-full"
+            />
+          )}
           <canvas
             ref={canvasRef}
             data-testid="game-canvas"
@@ -1778,6 +1826,15 @@ export function WarTableClient() {
             }}
             onPointerDown={(e) => {
               if (e.pointerType === 'mouse') {
+                if (session.config.graphics.mode === 'voxel_3d' && e.ctrlKey) {
+                  e.preventDefault();
+                  rotateDragRef.current = {
+                    pointerId: e.pointerId,
+                    lastX: e.clientX,
+                    lastY: e.clientY,
+                  };
+                  return;
+                }
                 if (e.button === 1 || e.button === 2) {
                   e.preventDefault();
                   mousePanRef.current = {
@@ -1843,11 +1900,80 @@ export function WarTableClient() {
             }}
           />
 
-          {/* Floating Chamfered Zoom Controls (+ / - / %) */}
+          {/* Loading Terrain Gate (prevents startup fallback flash) */}
+          {!terrainReady && (
+            <div
+              data-testid="terrain-loading-overlay"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center"
+              style={{ backgroundColor: 'rgba(10, 20, 32, 0.92)' }}
+            >
+              <div
+                className="sd-chamfer-sm sd-mono border px-5 py-3 text-xs font-bold tracking-widest uppercase"
+                style={{
+                  backgroundColor: 'var(--sd-surface)',
+                  borderColor: 'var(--sd-border-strong)',
+                  color: 'var(--sd-accent)',
+                }}
+              >
+                LOADING TERRAIN...
+              </div>
+            </div>
+          )}
+
+          {/* Floating Chamfered Zoom & 3D Voxel Camera Controls */}
           <div
             className="absolute right-2.5 bottom-2.5 flex flex-col items-stretch gap-1 lg:right-3 lg:bottom-3"
             data-testid="zoom-controls"
           >
+            {session.config.graphics.mode === 'voxel_3d' && (
+              <>
+                <button
+                  type="button"
+                  data-testid="cam-rotate-left-btn"
+                  aria-label="Rotate camera left 45 degrees"
+                  title="Rotate left 45°"
+                  onClick={() => engine.rotateCameraStep(-1)}
+                  className="sd-chamfer-sm flex h-11 w-11 items-center justify-center border hover:opacity-90 lg:h-9 lg:w-9"
+                  style={{
+                    backgroundColor: 'var(--sd-surface)',
+                    borderColor: 'var(--sd-border-strong)',
+                    color: 'var(--sd-accent)',
+                  }}
+                >
+                  <RotateCcw className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="cam-rotate-right-btn"
+                  aria-label="Rotate camera right 45 degrees"
+                  title="Rotate right 45°"
+                  onClick={() => engine.rotateCameraStep(1)}
+                  className="sd-chamfer-sm flex h-11 w-11 items-center justify-center border hover:opacity-90 lg:h-9 lg:w-9"
+                  style={{
+                    backgroundColor: 'var(--sd-surface)',
+                    borderColor: 'var(--sd-border-strong)',
+                    color: 'var(--sd-accent)',
+                  }}
+                >
+                  <RotateCw className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="cam-reset-view-btn"
+                  aria-label="Reset 3D camera view"
+                  title="Reset view"
+                  onClick={() => engine.resetCameraView()}
+                  className="sd-chamfer-sm flex h-11 w-11 items-center justify-center border hover:opacity-90 lg:h-9 lg:w-9"
+                  style={{
+                    backgroundColor: 'var(--sd-surface)',
+                    borderColor: 'var(--sd-border-strong)',
+                    color: 'var(--sd-text)',
+                  }}
+                >
+                  <Crosshair className="h-4 w-4" />
+                </button>
+              </>
+            )}
             <button
               type="button"
               data-testid="zoom-in-btn"
@@ -1901,7 +2027,9 @@ export function WarTableClient() {
               color: 'var(--sd-text-muted)',
             }}
           >
-            WASD/Drag: Pan · Wheel: Zoom · Esc: Cancel
+            {session.config.graphics.mode === 'voxel_3d'
+              ? 'WASD/Drag: Pan · Ctrl+Drag: Orbit · Wheel: Zoom · Esc: Cancel'
+              : 'WASD/Drag: Pan · Wheel: Zoom · Esc: Cancel'}
           </div>
           <div
             className="sd-chamfer-sm sd-mono pointer-events-none absolute bottom-2.5 left-2.5 border px-2 py-1 text-[10px] lg:hidden"

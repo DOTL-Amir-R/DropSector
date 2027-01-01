@@ -125,6 +125,20 @@ export class RoomManagerService {
 
     this.registerActionHandlers();
     this.startAuthoritativeTickLoop();
+    void this.hydrateFromRepository();
+  }
+
+  private async hydrateFromRepository(): Promise<void> {
+    try {
+      const persisted = await this.repository.listRooms(true);
+      for (const room of persisted) {
+        if (!this.rooms.has(room.code)) {
+          this.rooms.set(room.code, room);
+        }
+      }
+    } catch {
+      // Ignore startup hydration errors
+    }
   }
 
   public getRepository(): IRoomRepository {
@@ -285,6 +299,11 @@ export class RoomManagerService {
       clearInterval(this.tickIntervalHandle);
       this.tickIntervalHandle = null;
     }
+  }
+
+  public dispose(): void {
+    this.stopAuthoritativeTickLoop();
+    this.repository.close?.();
   }
 
   /**

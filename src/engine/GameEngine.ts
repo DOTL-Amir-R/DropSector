@@ -38,6 +38,18 @@ import { ProjectileSystem, type ArtilleryShell } from './projectileSystem';
 import { tacticalRenderer } from './renderer';
 import { createSeededRng } from './rng';
 import { soundEngine } from './sound';
+import { ENVIRONMENT_CONFIG } from '@/src/config/environmentConfig';
+import { NAVIGATION_CONFIG } from '@/src/config/navigationConfig';
+import { ObstacleSpatialGrid, type BuildingCollider } from './collision/ObstacleCollision';
+import {
+  buildChunkExclusionZones,
+  buildSectorDropObstacles,
+  placeRegionProps,
+  type WaterObstacle,
+} from './environment/ObstaclePlacer';
+import { buildSectorDropNavGrid, NavGrid } from './navigation/NavGrid';
+import { Pathfinder } from './navigation/Pathfinder';
+import { VoxelWorldRenderer } from './environment/VoxelWorldRenderer';
 import { spriteManager } from './spriteManager';
 import { createShuffledOrder, generateWorld } from './worldGenerator';
 import type { SectorStateDelta } from '@/backend/types';
@@ -119,6 +131,10 @@ export class GameEngine {
   private navalUnits = new NavalUnitController();
   private combatSystem = new CombatSystem();
   private projectileSystem = new ProjectileSystem();
+  private obstacleGrid: ObstacleSpatialGrid = new ObstacleSpatialGrid([]);
+  private waterObstacles: WaterObstacle[] = [];
+  private navGrid: NavGrid = new NavGrid(2048, 2048);
+  private pathfinder: Pathfinder = new Pathfinder(this.navGrid);
   private airportSeq = 1;
   private structureSeq = 1;
   private matchDurationSec: MatchDurationSec = sanitizeMatchDurationSec(GAME_CONFIG.matchDurationSec);
@@ -134,6 +150,8 @@ export class GameEngine {
   private isCameraPanning = false;
   private panLastClient: Point | null = null;
   private panKeys = new Set<string>();
+  private voxelCanvas: HTMLCanvasElement | null = null;
+  private voxelRenderer: VoxelWorldRenderer | null = null;
 
   private activeAbility: AbilityId | null = null;
   private repairArmed = false;
@@ -160,6 +178,7 @@ export class GameEngine {
     this.features = { ...GAME_CONFIG.features, ...initialConfig.features };
     this.theme = resolveTheme(initialConfig.themeId);
     this.graphics = sanitizeGraphicsPreferences(initialConfig.graphics);
+    this.camera.setIsometric(this.graphics.mode === 'voxel_3d');
     this.rng = createSeededRng(initialConfig.worldSeed);
     this.world = generateWorld(initialConfig.mapId, initialConfig.mode, initialConfig.worldSeed);
     this.initParticlePool();
@@ -205,6 +224,10 @@ export class GameEngine {
     this.onMatchComplete = cb;
   }
 
+  getObstacleGrid(): ObstacleSpatialGrid {
+    return this.obstacleGrid;
+  }
+
   private emitSnapshot(force = false) {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (!force && now - this.lastSnapshotEmitMs < GAME_CONFIG.juice.uiSnapshotIntervalMs) return;
@@ -244,6 +267,31 @@ export class GameEngine {
     );
     this.rng = createSeededRng((this.config.worldSeed ^ 0x9e3779b1) >>> 0);
     this.world = generateWorld(this.config.mapId, this.config.mode, this.config.worldSeed);
+    const { land: landObstacles, water: waterObstacles } = buildSectorDropObstacles(
+      this.world,
+      NAVIGATION_CONFIG.seaRockCollisionRadiusPx,
+    );
+    this.obstacleGrid = new ObstacleSpatialGrid(landObstacles);
+    this.waterObstacles = waterObstacles;
+    const preplacedBuildings: { x: number; y: number; radius: number }[] = [];
+    for (const ch of this.world.chunks) {
+      for (const s of ch.subSectors) {
+        if (s.building) {
+          preplacedBuildings.push({
+            x: s.building.x,
+            y: s.building.y,
+            radius: NAVIGATION_CONFIG.preplacedBuildingRadiusPx,
+          });
+        }
+      }
+    }
+    this.navGrid = buildSectorDropNavGrid(
+      this.world,
+      landObstacles,
+      waterObstacles,
+      preplacedBuildings,
+    );
+    this.pathfinder = new Pathfinder(this.navGrid);
 
     this.subSectorMap.clear();
     this.chunks = this.world.chunks.map((chunkData) => {
@@ -361,6 +409,7 @@ export class GameEngine {
     this.features = { ...GAME_CONFIG.features, ...nextConfig.features };
     this.theme = resolveTheme(nextConfig.themeId);
     this.graphics = sanitizeGraphicsPreferences(nextConfig.graphics);
+    this.camera.setIsometric(this.graphics.mode === 'voxel_3d');
     this.preloadActiveSpritePacks();
     this.resetMatchState(true);
     this.emitSnapshot(true);
@@ -406,6 +455,7 @@ export class GameEngine {
 
   setGraphics(graphics: GraphicsPreferences) {
     this.graphics = sanitizeGraphicsPreferences(graphics);
+    this.camera.setIsometric(this.graphics.mode === 'voxel_3d');
     this.preloadActiveSpritePacks();
   }
 
@@ -457,6 +507,39 @@ export class GameEngine {
     if (this.rafId === null) this.rafId = requestAnimationFrame(this.loop);
   }
 
+  attachVoxelCanvas(canvas: HTMLCanvasElement | null) {
+    if (!canvas) {
+      this.detachVoxelCanvas();
+      return;
+    }
+    if (this.voxelCanvas === canvas && this.voxelRenderer) return;
+    this.detachVoxelCanvas();
+    this.voxelCanvas = canvas;
+    this.voxelRenderer = new VoxelWorldRenderer();
+    this.voxelRenderer.attachCanvas(canvas);
+  }
+
+  detachVoxelCanvas() {
+    if (this.voxelRenderer) {
+      this.voxelRenderer.dispose();
+      this.voxelRenderer = null;
+    }
+    this.voxelCanvas = null;
+  }
+
+  rotateCameraBy(deltaYawDeg: number, deltaPitchDeg = 0) {
+    this.camera.rotateBy(deltaYawDeg, deltaPitchDeg);
+  }
+
+  rotateCameraStep(dir: -1 | 1) {
+    this.camera.rotateStep45(dir);
+  }
+
+  resetCameraView() {
+    this.camera.resetOrientation();
+    this.showOverview();
+  }
+
   detachCanvas() {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -465,6 +548,7 @@ export class GameEngine {
     window.removeEventListener('resize', this.resize);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.detachVoxelCanvas();
     this.canvas = null;
     this.ctx = null;
   }
@@ -1185,12 +1269,19 @@ export class GameEngine {
         const ap = ch.airports[i];
         if (ap.subSectorId === sub.data.id) {
           ch.airports.splice(i, 1);
+          const r = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.airport;
+          this.navGrid.setFootprintBlocked(ap.x, ap.y, r, false);
+          this.pathfinder.invalidateIntersectingPaths(ap.x, ap.y, r);
           this.airUnits.reassignJetsFromAirport(ap.id, ap.ownerId, this.chunks);
         }
       }
       for (let i = ch.structures.length - 1; i >= 0; i--) {
-        if (ch.structures[i].subSectorId === sub.data.id) {
+        const st = ch.structures[i];
+        if (st.subSectorId === sub.data.id) {
           ch.structures.splice(i, 1);
+          const r = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii[st.type];
+          this.navGrid.setFootprintBlocked(st.x, st.y, r, false);
+          this.pathfinder.invalidateIntersectingPaths(st.x, st.y, r);
         }
       }
     }
@@ -1231,6 +1322,9 @@ export class GameEngine {
       ap.damageFlashTimer = 1;
       if (dmg.destroyed) {
         ch.airports.splice(idx, 1);
+        const r = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.airport;
+        this.navGrid.setFootprintBlocked(ap.x, ap.y, r, false);
+        this.pathfinder.invalidateIntersectingPaths(ap.x, ap.y, r);
         this.airUnits.reassignJetsFromAirport(ap.id, ap.ownerId, this.chunks);
         soundEngine.playExplosion();
         this.spawnParticles(ap.x, ap.y, 32, this.theme.ui.danger, 240);
@@ -1290,6 +1384,9 @@ export class GameEngine {
       if (dmg.destroyed) {
         const meta = getStructureMeta(st.type);
         ch.structures.splice(idx, 1);
+        const r = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii[st.type];
+        this.navGrid.setFootprintBlocked(st.x, st.y, r, false);
+        this.pathfinder.invalidateIntersectingPaths(st.x, st.y, r);
         soundEngine.playExplosion();
         this.spawnParticles(st.x, st.y, 26, this.theme.ui.danger, 210);
         this.spawnPopup(`${meta.shortCode} DESTROYED!`, ch.data.code, st.x, st.y - 12, this.theme.ui.danger, 1.0);
@@ -1337,6 +1434,13 @@ export class GameEngine {
     if (ch.airports.some((a) => Math.hypot(worldPt.x - a.x, worldPt.y - a.y) < 30)) {
       return { valid: false, subSector: null };
     }
+    const footprintRadius = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii[type];
+    if (
+      this.obstacleGrid.overlapsBlockingObstacle(worldPt.x, worldPt.y, footprintRadius) ||
+      !this.navGrid.isFootprintClearForBuilding(worldPt.x, worldPt.y, footprintRadius)
+    ) {
+      return { valid: false, subSector: null };
+    }
     return { valid: true, subSector: sub };
   }
 
@@ -1379,6 +1483,9 @@ export class GameEngine {
       damageFlashTimer: 0,
     };
     ch.structures.push(st);
+    const stRadius = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii[type];
+    this.navGrid.setFootprintBlocked(st.x, st.y, stRadius, true);
+    this.pathfinder.invalidateIntersectingPaths(st.x, st.y, stRadius);
     soundEngine.playPerfect();
     this.spawnParticles(st.x, st.y, 16, meta.accentHex, 165);
     this.spawnPopup(`${meta.shortCode} ONLINE`, sub.data.code, st.x, st.y - 14, faction.colorHex, 0.9);
@@ -1454,12 +1561,17 @@ export class GameEngine {
     const sub = this.subSectorMap.get(chosen.subSectorId);
     if (!sub) return false;
 
+    const lm = this.chunks[sub.data.chunkIndex]?.data.landmasses.find(
+      (l) => l.id === sub.data.landmassId,
+    );
     const squad = this.groundUnits.spawnSquad({
       unitId,
       ownerId: factionId,
       colorHex: faction.colorHex,
       barracks: chosen,
       landmassId: sub.data.landmassId,
+      navGrid: this.navGrid,
+      landmassOutline: lm?.outline,
     });
     this.addFactionRequisition(factionId, -spec.cost);
     chosen.pulseTimer = 0.85;
@@ -1502,6 +1614,7 @@ export class GameEngine {
       yardId: chosen.id,
       spawnPt,
       chunks: this.chunks,
+      navGrid: this.navGrid,
     });
     this.addFactionRequisition(factionId, -spec.cost);
     chosen.pulseTimer = 0.85;
@@ -1548,7 +1661,12 @@ export class GameEngine {
             targetKind: 'ship',
           });
         } else {
-          this.groundUnits.commandSquad(sq.id, humanId, { kind: 'ship', shipId: friendlyTransporter.id });
+          this.groundUnits.commandSquad(
+            sq.id,
+            humanId,
+            { kind: 'ship', shipId: friendlyTransporter.id },
+            this.pathfinder,
+          );
         }
         this.lastEventText = 'Infantry ordered to board Transporter';
         return true;
@@ -1569,7 +1687,12 @@ export class GameEngine {
             targetKind: 'squad',
           });
         } else {
-          this.groundUnits.commandSquad(sq.id, humanId, { kind: 'squad', squadId: enemySq.id });
+          this.groundUnits.commandSquad(
+            sq.id,
+            humanId,
+            { kind: 'squad', squadId: enemySq.id },
+            this.pathfinder,
+          );
         }
         return true;
       }
@@ -1587,7 +1710,12 @@ export class GameEngine {
             targetKind: 'subSector',
           });
         } else {
-          this.groundUnits.commandSquad(sq.id, humanId, { kind: 'subSector', subSectorId: hitSub.data.id });
+          this.groundUnits.commandSquad(
+            sq.id,
+            humanId,
+            { kind: 'subSector', subSectorId: hitSub.data.id },
+            this.pathfinder,
+          );
         }
         return true;
       }
@@ -1604,7 +1732,12 @@ export class GameEngine {
             targetKind: 'point',
           });
         } else {
-          this.groundUnits.commandSquad(sq.id, humanId, { kind: 'point', x: worldPt.x, y: worldPt.y });
+          this.groundUnits.commandSquad(
+            sq.id,
+            humanId,
+            { kind: 'point', x: worldPt.x, y: worldPt.y },
+            this.pathfinder,
+          );
         }
         return true;
       }
@@ -1632,7 +1765,13 @@ export class GameEngine {
           targetKind: 'ship',
         });
       } else {
-        this.navalUnits.commandShip(ship.id, humanId, { kind: 'ship', shipId: enemyShip.id }, this.chunks);
+        this.navalUnits.commandShip(
+          ship.id,
+          humanId,
+          { kind: 'ship', shipId: enemyShip.id },
+          this.chunks,
+          this.pathfinder,
+        );
       }
       return true;
     }
@@ -1656,6 +1795,7 @@ export class GameEngine {
           humanId,
           { kind: 'beach', x: worldPt.x, y: worldPt.y, subSectorId: targetSubId, landmassId: hitLm.id },
           this.chunks,
+          this.pathfinder,
         );
       }
       this.lastEventText = 'Transporter ordered to beach landing';
@@ -1678,6 +1818,7 @@ export class GameEngine {
           humanId,
           { kind: 'subSector', subSectorId: hitSub.data.id },
           this.chunks,
+          this.pathfinder,
         );
       }
       return true;
@@ -1698,6 +1839,7 @@ export class GameEngine {
           humanId,
           { kind: 'point', x: worldPt.x, y: worldPt.y },
           this.chunks,
+          this.pathfinder,
         );
       }
       return true;
@@ -1724,6 +1866,13 @@ export class GameEngine {
       sub.building &&
       Math.hypot(worldPt.x - sub.building.x, worldPt.y - sub.building.y) <
         COMBAT_CONFIG.airport.minPlacementClearancePx
+    ) {
+      return { valid: false, subSector: null };
+    }
+    const airportFootprint = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.airport;
+    if (
+      this.obstacleGrid.overlapsBlockingObstacle(worldPt.x, worldPt.y, airportFootprint) ||
+      !this.navGrid.isFootprintClearForBuilding(worldPt.x, worldPt.y, airportFootprint)
     ) {
       return { valid: false, subSector: null };
     }
@@ -1763,6 +1912,9 @@ export class GameEngine {
       damageFlashTimer: 0,
     };
     ch.airports.push(ap);
+    const apRadius = ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.airport;
+    this.navGrid.setFootprintBlocked(ap.x, ap.y, apRadius, true);
+    this.pathfinder.invalidateIntersectingPaths(ap.x, ap.y, apRadius);
     soundEngine.playPerfect();
     this.spawnParticles(ap.x, ap.y, 18, faction.colorHex, 175);
     this.spawnPopup('AIRPORT ONLINE', `${sub.data.code} · Jets Ready`, ap.x, ap.y - 16, faction.colorHex, 0.95);
@@ -2887,6 +3039,7 @@ export class GameEngine {
           });
         }
       }
+      this.rebuildNavBuildingBlocks();
     }
 
     // Sync infantry squads
@@ -3214,6 +3367,40 @@ export class GameEngine {
         ? this.canPlaceStructureAt(this.activeHumanFactionId, this.activeBuildStructure, this.pointerWorld).valid
         : false;
 
+    // Sync real-time Three.js InstancedMesh canvas underneath when voxel_3d is active
+    if (this.graphics.mode === 'voxel_3d' && this.voxelRenderer) {
+      const clearZones = this.chunks.flatMap((c) => buildChunkExclusionZones(c.data));
+      const placements = this.chunks.flatMap((c) =>
+        placeRegionProps(
+          (this.world.seed ^ ((c.data.chunkIndex + 1) * 7919)) >>> 0,
+          c.data.bounds,
+          c.data.landmasses,
+          buildChunkExclusionZones(c.data),
+          'sectorDrop',
+        ),
+      );
+      const landmasses = this.chunks.flatMap((c) => c.data.landmasses);
+      this.voxelRenderer.ensureScene({
+        key: `sd-${this.world.seed}`,
+        seed: this.world.seed,
+        width: this.world.worldWidth,
+        height: this.world.worldHeight,
+        landmasses,
+        clearZones,
+        placements,
+        kind: 'sectorDrop',
+      });
+      this.voxelRenderer.render({
+        x: this.camera.x,
+        y: this.camera.y,
+        zoom: this.camera.zoom,
+        yawDeg: this.camera.yawDeg,
+        pitchDeg: this.camera.pitchDeg,
+        viewW: this.viewportW,
+        viewH: this.viewportH,
+      });
+    }
+
     tacticalRenderer.renderWorld({
       ctx: this.ctx,
       width: this.viewportW,
@@ -3254,9 +3441,71 @@ export class GameEngine {
     });
   }
 
+  public getNavGrid(): NavGrid {
+    return this.navGrid;
+  }
+
+  public getPathfinder(): Pathfinder {
+    return this.pathfinder;
+  }
+
+  public getBuildingColliders(): BuildingCollider[] {
+    return this.buildSolidBuildingList();
+  }
+
+  private buildSolidBuildingList(): BuildingCollider[] {
+    const out: BuildingCollider[] = [];
+    for (const sub of this.subSectorMap.values()) {
+      if (sub.building) {
+        out.push({
+          id: sub.building.id,
+          x: sub.building.x,
+          y: sub.building.y,
+          radius: NAVIGATION_CONFIG.preplacedBuildingRadiusPx,
+        });
+      }
+    }
+    for (const ch of this.chunks) {
+      for (const ap of ch.airports) {
+        out.push({
+          id: ap.id,
+          x: ap.x,
+          y: ap.y,
+          radius: ENVIRONMENT_CONFIG.collision.buildingFootprintRadii.airport,
+        });
+      }
+      for (const st of ch.structures) {
+        out.push({
+          id: st.id,
+          x: st.x,
+          y: st.y,
+          radius: ENVIRONMENT_CONFIG.collision.buildingFootprintRadii[st.type],
+        });
+      }
+    }
+    return out;
+  }
+
+  private rebuildNavBuildingBlocks(): void {
+    this.navGrid.clearAllBuildingBlocks();
+    const buildings = this.buildSolidBuildingList();
+    for (const b of buildings) {
+      this.navGrid.setFootprintBlocked(b.x, b.y, b.radius, true);
+    }
+    this.pathfinder.clear();
+  }
+
   private stepCombinedArms(dt: number, emitVfx: boolean) {
+    this.pathfinder.beginTick();
+    const buildingColliders = this.buildSolidBuildingList();
+
     // 1. Land Infantry Squads (10-dot squads)
-    this.groundUnits.update(dt, this.chunks, this.subSectorMap, this.navalUnits.ships, {
+    this.groundUnits.update(
+      dt,
+      this.chunks,
+      this.subSectorMap,
+      this.navalUnits.ships,
+      {
       onDamageSubSector: (subId, atk, raw, ap, src) => this.damageSubSector(subId, atk, raw, ap, src),
       onDamageStructure: (stId, atk, raw, ap) => this.damageStructure(stId, atk, raw, ap, 1),
       onDamageAirport: (apId, atk, raw, ap) => this.damageAirport(apId, atk, raw, ap, 1),
@@ -3274,7 +3523,12 @@ export class GameEngine {
       onFireTracer: (ownerId, colorHex, x1, y1, x2, y2) => {
         this.combatSystem.emitTracer(ownerId, colorHex, x1, y1, x2, y2, 0.16);
       },
-    });
+      },
+      this.obstacleGrid,
+      this.pathfinder,
+      buildingColliders,
+      this.elapsedSec,
+    );
 
     // 2. Navy Fleet (Transporter, AA Frigate, Destroyer, Aircraft Carrier)
     this.navalUnits.update(
@@ -3305,6 +3559,8 @@ export class GameEngine {
           this.combatSystem.emitTracer(ownerId, colorHex, x1, y1, x2, y2, 0.22);
         },
       },
+      this.pathfinder,
+      this.waterObstacles,
     );
 
     // 3. Automated AA Defense Turrets

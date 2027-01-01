@@ -57,3 +57,13 @@ server.listen(port, hostname, () => {
     );
   }
 });
+
+const shutdown = () => {
+  paastaAdapter.dispose();
+  roomManager.dispose();
+  server.close(() => {
+    process.exit(0);
+  });
+};
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);

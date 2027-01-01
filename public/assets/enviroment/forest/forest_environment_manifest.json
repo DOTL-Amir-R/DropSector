@@ -1,0 +1,223 @@
+{
+  "pack": "forest",
+  "exportedAt": "2027-01-01T12:27:03.610Z",
+  "terrainNames": [
+    "forest_terrain_grass",
+    "forest_terrain_moss_floor",
+    "forest_terrain_dirt_path",
+    "forest_terrain_rocky_ground",
+    "forest_terrain_stream",
+    "forest_terrain_hill_slope"
+  ],
+  "propNames": [
+    "forest_grass_tuft",
+    "forest_fern_bush",
+    "forest_pine_tree",
+    "forest_oak_tree",
+    "forest_mossy_stump",
+    "forest_boulder",
+    "forest_stone_cluster",
+    "forest_mountain_peak",
+    "forest_rock_cliff"
+  ],
+  "assets": [
+    {
+      "id": "forest_terrain_grass",
+      "label": "Terrain: Grass Meadow",
+      "kind": "terrain",
+      "glbFile": "forest_terrain_grass.glb",
+      "animations": [],
+      "bounds": {
+        "width": 2,
+        "height": 0.5,
+        "depth": 2
+      }
+    },
+    {
+      "id": "forest_terrain_moss_floor",
+      "label": "Terrain: Moss Floor",
+      "kind": "terrain",
+      "glbFile": "forest_terrain_moss_floor.glb",
+      "animations": [],
+      "bounds": {
+        "width": 2,
+        "height": 0.5,
+        "depth": 2
+      }
+    },
+    {
+      "id": "forest_terrain_dirt_path",
+      "label": "Terrain: Dirt Path",
+      "kind": "terrain",
+      "glbFile": "forest_terrain_dirt_path.glb",
+      "animations": [],
+      "bounds": {
+        "width": 2,
+        "height": 0.5,
+        "depth": 2
+      }
+    },
+    {
+      "id": "forest_terrain_rocky_ground",
+      "label": "Terrain: Rocky Ground",
+      "kind": "terrain",
+      "glbFile": "forest_terrain_rocky_ground.glb",
+      "animations": [],
+      "bounds": {
+        "width": 2,
+        "height": 0.5,
+        "depth": 2
+      }
+    },
+    {
+      "id": "forest_terrain_stream",
+      "label": "Terrain: Forest Stream",
+      "kind": "terrain",
+      "glbFile": "forest_terrain_stream.glb",
+      "animations": [
+        "water_ripple"
+      ],
+      "bounds": {
+        "width": 2,
+        "height": 0.5,
+        "depth": 2
+      }
+    },
+    {
+      "id": "forest_terrain_hill_slope",
+      "label": "Terrain: Hill Slope",
+      "kind": "terrain",
+      "glbFile": "forest_terrain_hill_slope.glb",
+      "animations": [],
+      "bounds": {
+        "width": 2,
+        "height": 1,
+        "depth": 2
+      }
+    },
+    {
+      "id": "forest_grass_tuft",
+      "label": "Forest Grass Tuft",
+      "kind": "prop",
+      "glbFile": "forest_grass_tuft.glb",
+      "animations": [
+        "wind_sway_gentle",
+        "wind_sway_strong",
+        "hit_shake"
+      ],
+      "bounds": {
+        "width": 0.675,
+        "height": 0.525,
+        "depth": 0.6
+      }
+    },
+    {
+      "id": "forest_fern_bush",
+      "label": "Forest Fern Bush",
+      "kind": "prop",
+      "glbFile": "forest_fern_bush.glb",
+      "animations": [
+        "wind_sway_gentle",
+        "wind_sway_strong",
+        "hit_shake"
+      ],
+      "bounds": {
+        "width": 1.275,
+        "height": 0.51,
+        "depth": 1.275
+      }
+    },
+    {
+      "id": "forest_pine_tree",
+      "label": "Forest Pine Tree",
+      "kind": "prop",
+      "glbFile": "forest_pine_tree.glb",
+      "animations": [
+        "wind_sway_gentle",
+        "wind_sway_strong",
+        "hit_shake"
+      ],
+      "bounds": {
+        "width": 1.84,
+        "height": 3.68,
+        "depth": 1.725
+      }
+    },
+    {
+      "id": "forest_oak_tree",
+      "label": "Forest Oak Tree",
+      "kind": "prop",
+      "glbFile": "forest_oak_tree.glb",
+      "animations": [
+        "wind_sway_gentle",
+        "wind_sway_strong",
+        "hit_shake"
+      ],
+      "bounds": {
+        "width": 1.955,
+        "height": 2.473,
+        "depth": 1.61
+      }
+    },
+    {
+      "id": "forest_mossy_stump",
+      "label": "Forest Mossy Stump",
+      "kind": "prop",
+      "glbFile": "forest_mossy_stump.glb",
+      "animations": [],
+      "bounds": {
+        "width": 1.045,
+        "height": 0.57,
+        "depth": 0.855
+      }
+    },
+    {
+      "id": "forest_boulder",
+      "label": "Forest Boulder",
+      "kind": "prop",
+      "glbFile": "forest_boulder.glb",
+      "animations": [],
+      "bounds": {
+        "width": 1.1,
+        "height": 0.77,
+        "depth": 1.1
+      }
+    },
+    {
+      "id": "forest_stone_cluster",
+      "label": "Forest Stone Cluster",
+      "kind": "prop",
+      "glbFile": "forest_stone_cluster.glb",
+      "animations": [],
+      "bounds": {
+        "width": 0.95,
+        "height": 0.38,
+        "depth": 0.95
+      }
+    },
+    {
+      "id": "forest_mountain_peak",
+      "label": "Forest Mountain Peak",
+      "kind": "prop",
+      "glbFile": "forest_mountain_peak.glb",
+      "animations": [],
+      "bounds": {
+        "width": 6.38,
+        "height": 4.84,
+        "depth": 5.94
+      }
+    },
+    {
+      "id": "forest_rock_cliff",
+      "label": "Forest Rock Cliff",
+      "kind": "prop",
+      "glbFile": "forest_rock_cliff.glb",
+      "animations": [],
+      "bounds": {
+        "width": 5.51,
+        "height": 2.47,
+        "depth": 2.47
+      }
+    }
+  ]
+}

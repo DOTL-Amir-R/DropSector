@@ -1,4 +1,5 @@
 import type { IRoomRepository, MatchStatsRecord, SectorRoomState } from '../types';
+import { SqliteRoomRepository } from './SqliteRoomRepository';
 
 /**
  * GoF Repository Strategy 1: Ultra-Fast 0ms In-Memory Repository.
@@ -155,6 +156,16 @@ export class CompositeCachedRoomRepository implements IRoomRepository {
     return this.persistentStore.providerName;
   }
 
+  public isHealthy(): boolean {
+    return typeof this.persistentStore.isHealthy === 'function'
+      ? this.persistentStore.isHealthy()
+      : true;
+  }
+
+  public close(): void {
+    this.persistentStore.close?.();
+  }
+
   public async getRoom(code: string): Promise<SectorRoomState | null> {
     const cached = await this.fastCache.getRoom(code);
     if (cached) return cached;
@@ -176,7 +187,7 @@ export class CompositeCachedRoomRepository implements IRoomRepository {
   }
 
   public async listRooms(lobbyOnly?: boolean): Promise<SectorRoomState[]> {
-    return this.fastCache.listRooms(lobbyOnly);
+    return this.persistentStore.listRooms(lobbyOnly);
   }
 
   public async recordMatchStats(stats: MatchStatsRecord): Promise<void> {
@@ -195,6 +206,11 @@ export class CompositeCachedRoomRepository implements IRoomRepository {
  */
 export class RoomRepositoryFactory {
   public static createFromEnv(env: Record<string, string | undefined> = process.env): IRoomRepository {
+    const sqlitePath = env.SQLITE_DB_PATH;
+    if (sqlitePath && sqlitePath.trim().length > 0) {
+      return new CompositeCachedRoomRepository(new SqliteRoomRepository(sqlitePath.trim()));
+    }
+
     const mongoUri = env.MONGODB_URI || env.MONGO_URL;
     if (mongoUri && mongoUri.trim().length > 0) {
       return new CompositeCachedRoomRepository(new MongoRoomRepository(mongoUri.trim()));

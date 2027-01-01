@@ -218,12 +218,23 @@ export class PaastaNodeAdapter implements IRoomEventObserver {
         res.end();
         return true;
       }
-      this.sendJson(req, res, 200, {
-        ok: true,
+      const repo = this.roomManager.getRepository();
+      const backingProvider =
+        'getBackingProviderName' in repo && typeof repo.getBackingProviderName === 'function'
+          ? repo.getBackingProviderName()
+          : repo.providerName;
+      const persistenceHealthy =
+        typeof repo.isHealthy === 'function' ? repo.isHealthy() : true;
+
+      this.sendJson(req, res, persistenceHealthy ? 200 : 503, {
+        ok: persistenceHealthy,
         service: 'sector-drop-authoritative-backend',
         adapter: 'node-ws',
         tickRateHz: this.roomManager.getConfig().tickRateHz,
-        persistenceProvider: this.roomManager.getRepository().providerName,
+        persistenceProvider: repo.providerName,
+        backingProvider,
+        sqliteEnabled: backingProvider === 'sqlite',
+        persistenceHealthy,
         activeRoomsCount: this.roomManager.listActiveRooms(false).length,
         connectedSocketsCount: this.sessions.size,
         onlineCount: this.presence.getOnlineCount(),

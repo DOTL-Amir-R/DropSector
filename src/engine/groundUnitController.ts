@@ -1,7 +1,16 @@
+import { ENVIRONMENT_CONFIG } from '@/src/config/environmentConfig';
+import { NAVIGATION_CONFIG } from '@/src/config/navigationConfig';
 import { getGroundUnitType, type GroundUnitId } from '@/src/config/units';
+import {
+  resolveCircleAgainstBuildings,
+  type BuildingCollider,
+  type ObstacleSpatialGrid,
+} from './collision/ObstacleCollision';
 import { applyDamageToTarget } from './combatMath';
 import { findLandmassAtPoint, findLandmassById, findNearestCoastPointOnLandmass } from './combatSystem';
 import { pointInPolygon } from './geometry';
+import type { NavGrid } from './navigation/NavGrid';
+import type { Pathfinder } from './navigation/Pathfinder';
 import type {
   AirportInstance,
   ChunkRuntimeState,
@@ -78,9 +87,22 @@ export class GroundUnitController {
     colorHex: string;
     barracks: StructureInstance;
     landmassId: string;
+    navGrid?: NavGrid;
+    landmassOutline?: readonly Point[];
   }): GroundUnit {
     const spec = getGroundUnitType(params.unitId);
     const angle = (this.idSeq * 1.1) % (Math.PI * 2);
+    const spawnPt = params.navGrid
+      ? params.navGrid.findSafeBarracksSpawn(
+          params.barracks.x,
+          params.barracks.y,
+          angle,
+          params.landmassOutline,
+        )
+      : {
+          x: params.barracks.x + Math.cos(angle) * 16,
+          y: params.barracks.y + Math.sin(angle) * 16,
+        };
     const squad: GroundUnit = {
       id: `sq-${this.idSeq++}`,
       unitId: params.unitId,
@@ -88,8 +110,8 @@ export class GroundUnitController {
       colorHex: params.colorHex,
       homeBarracksId: params.barracks.id,
       landmassId: params.landmassId,
-      x: params.barracks.x + Math.cos(angle) * 16,
-      y: params.barracks.y + Math.sin(angle) * 16,
+      x: spawnPt.x,
+      y: spawnPt.y,
       angle: 0,
       hp: spec.maxHp,
       maxHp: spec.maxHp,
@@ -105,11 +127,17 @@ export class GroundUnitController {
     return squad;
   }
 
-  commandSquad(squadId: string, ownerId: string, target: GroundTargetRef): boolean {
+  commandSquad(
+    squadId: string,
+    ownerId: string,
+    target: GroundTargetRef,
+    pathfinder?: Pathfinder,
+  ): boolean {
     const squad = this.squads.find((s) => s.id === squadId && s.ownerId === ownerId);
     if (!squad || squad.state === 'EMBARKED') return false;
     squad.target = target;
     squad.state = target.kind === 'ship' ? 'BOARDING' : 'MOVING';
+    pathfinder?.clearEntity(squad.id);
     return true;
   }
 
@@ -254,7 +282,13 @@ export class GroundUnitController {
     subSectorMap: Map<string, SubSectorRuntimeState>,
     ships: NavalUnit[],
     callbacks: GroundCombatCallbacks,
+    obstacles?: ObstacleSpatialGrid,
+    pathfinder?: Pathfinder,
+    buildings?: readonly BuildingCollider[],
+    nowSec = 0,
   ) {
+    const squadRadius = ENVIRONMENT_CONFIG.collision.unitRadii.sectorDropSquad;
+    const arrivalPx = NAVIGATION_CONFIG.waypointArrivalPx.ground;
     for (let i = this.squads.length - 1; i >= 0; i--) {
       const squad = this.squads[i];
       if (!squad) continue;
@@ -270,6 +304,7 @@ export class GroundUnitController {
         if (!ship) {
           // Transporter destroyed while carrying squad -> squad lost at sea
           this.squads.splice(i, 1);
+          pathfinder?.clearEntity(squad.id);
           callbacks.onSquadDestroyed?.(squad);
         } else {
           squad.x = ship.x;
@@ -323,16 +358,23 @@ export class GroundUnitController {
           if (!ship.embarkedSquadIds.includes(squad.id)) {
             ship.embarkedSquadIds.push(squad.id);
           }
+          pathfinder?.clearEntity(squad.id);
           callbacks.onSquadEmbarked?.(squad, ship);
           continue;
         }
-        const mdx = boardPoint.x - squad.x;
-        const mdy = boardPoint.y - squad.y;
-        const mdist = Math.hypot(mdx, mdy) || 1;
-        squad.angle = Math.atan2(mdy, mdx);
-        const step = Math.min(mdist, spec.speedPxPerSec * dt);
-        squad.x += (mdx / mdist) * step;
-        squad.y += (mdy / mdist) * step;
+        let moveGoal = boardPoint;
+        if (pathfinder) {
+          pathfinder.requestPath(squad.id, squad, boardPoint, 'land', nowSec);
+          moveGoal = pathfinder.advanceEntityPath(squad.id, squad, arrivalPx) ?? boardPoint;
+        }
+        this.moveSquadOnLand(
+          squad,
+          moveGoal,
+          spec.speedPxPerSec * dt,
+          chunks,
+          obstacles,
+          buildings,
+        );
         continue;
       }
 
@@ -341,10 +383,23 @@ export class GroundUnitController {
         if (dist <= 8) {
           squad.target = null;
           squad.state = 'IDLE';
+          pathfinder?.clearEntity(squad.id);
           continue;
         }
         squad.state = 'MOVING';
-        this.moveSquadOnLand(squad, resolved.pos, spec.speedPxPerSec * dt, chunks);
+        let moveGoal = resolved.pos;
+        if (pathfinder) {
+          pathfinder.requestPath(squad.id, squad, resolved.pos, 'land', nowSec);
+          moveGoal = pathfinder.advanceEntityPath(squad.id, squad, arrivalPx) ?? resolved.pos;
+        }
+        this.moveSquadOnLand(
+          squad,
+          moveGoal,
+          spec.speedPxPerSec * dt,
+          chunks,
+          obstacles,
+          buildings,
+        );
         continue;
       }
 
@@ -352,6 +407,7 @@ export class GroundUnitController {
       if (resolved.attackable && dist <= spec.attackRangePx) {
         squad.state = 'ATTACKING';
         squad.angle = Math.atan2(dy, dx);
+        pathfinder?.clearEntity(squad.id);
         if (squad.fireCooldownSec <= 0 && squad.target) {
           squad.fireCooldownSec = spec.fireRateSec;
           callbacks.onFireTracer?.(
@@ -369,7 +425,10 @@ export class GroundUnitController {
               spec.damage,
               spec.armorPiercing,
             );
-            if (destroyed) squad.target = null;
+            if (destroyed) {
+              pathfinder?.clearEntity(squad.target.squadId);
+              squad.target = null;
+            }
           } else if (squad.target.kind === 'structure') {
             callbacks.onDamageStructure(
               squad.target.structureId,
@@ -396,7 +455,56 @@ export class GroundUnitController {
         }
       } else {
         squad.state = 'MOVING';
-        this.moveSquadOnLand(squad, resolved.pos, spec.speedPxPerSec * dt, chunks);
+        let moveGoal = resolved.pos;
+        if (pathfinder) {
+          pathfinder.requestPath(squad.id, squad, resolved.pos, 'land', nowSec);
+          moveGoal = pathfinder.advanceEntityPath(squad.id, squad, arrivalPx) ?? resolved.pos;
+        }
+        this.moveSquadOnLand(
+          squad,
+          moveGoal,
+          spec.speedPxPerSec * dt,
+          chunks,
+          obstacles,
+          buildings,
+        );
+      }
+    }
+
+    // Gentle sibling squad separation + final building clamp so squads never stack
+    const sepRadius = NAVIGATION_CONFIG.groundSeparationRadiusPx;
+    for (let i = 0; i < this.squads.length; i++) {
+      const a = this.squads[i];
+      if (!a || a.state === 'EMBARKED') continue;
+      for (let j = i + 1; j < this.squads.length; j++) {
+        const b = this.squads[j];
+        if (!b || b.state === 'EMBARKED' || a.landmassId !== b.landmassId) continue;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq >= sepRadius * sepRadius) continue;
+        const d = Math.sqrt(dSq) || 0.01;
+        const push = (sepRadius - d) * 0.25;
+        const nx = dx / d;
+        const ny = dy / d;
+        const lm = findLandmassById(a.landmassId, chunks);
+        const ax = a.x - nx * push;
+        const ay = a.y - ny * push;
+        const bx = b.x + nx * push;
+        const by = b.y + ny * push;
+        if (!lm || pointInPolygon({ x: ax, y: ay }, lm.outline)) {
+          a.x = ax;
+          a.y = ay;
+        }
+        if (!lm || pointInPolygon({ x: bx, y: by }, lm.outline)) {
+          b.x = bx;
+          b.y = by;
+        }
+      }
+      if (obstacles) {
+        obstacles.resolveCircleWithBuildings(a, squadRadius, buildings ?? []);
+      } else if (buildings && buildings.length > 0) {
+        resolveCircleAgainstBuildings(a, squadRadius, buildings);
       }
     }
   }
@@ -406,15 +514,31 @@ export class GroundUnitController {
     goal: Point,
     maxStep: number,
     chunks: ChunkRuntimeState[],
+    obstacles?: ObstacleSpatialGrid,
+    buildings?: readonly BuildingCollider[],
   ) {
     const dx = goal.x - squad.x;
     const dy = goal.y - squad.y;
     const dist = Math.hypot(dx, dy);
     if (dist < 1e-3) return;
+    const squadRadius = ENVIRONMENT_CONFIG.collision.unitRadii.sectorDropSquad;
+    let dirX = dx / dist;
+    let dirY = dy / dist;
+    if (obstacles) {
+      const rep = obstacles.computeSteeringRepulsion(squad.x, squad.y, squadRadius, dirX, dirY);
+      const svx = dirX + rep.x * 0.65;
+      const svy = dirY + rep.y * 0.65;
+      const svLen = Math.hypot(svx, svy) || 1;
+      dirX = svx / svLen;
+      dirY = svy / svLen;
+    }
+
     const step = Math.min(dist, maxStep);
-    const nx = squad.x + (dx / dist) * step;
-    const ny = squad.y + (dy / dist) * step;
-    squad.angle = Math.atan2(dy, dx);
+    const prevX = squad.x;
+    const prevY = squad.y;
+    const nx = squad.x + dirX * step;
+    const ny = squad.y + dirY * step;
+    squad.angle = Math.atan2(dirY, dirX);
 
     const lm = findLandmassById(squad.landmassId, chunks);
     if (!lm || pointInPolygon({ x: nx, y: ny }, lm.outline)) {
@@ -439,6 +563,25 @@ export class GroundUnitController {
             squad.target = null;
             squad.state = 'IDLE';
           }
+        }
+      }
+    }
+
+    const hitStaticOrBld = obstacles
+      ? obstacles.resolveCircleWithBuildings(squad, squadRadius, buildings ?? [])
+      : buildings && buildings.length > 0
+        ? resolveCircleAgainstBuildings(squad, squadRadius, buildings)
+        : false;
+    if (hitStaticOrBld) {
+      if (lm && !pointInPolygon({ x: squad.x, y: squad.y }, lm.outline)) {
+        // Keep squad inside its landmass if obstacle push touched the shoreline
+        if (pointInPolygon({ x: prevX, y: squad.y }, lm.outline)) {
+          squad.x = prevX;
+        } else if (pointInPolygon({ x: squad.x, y: prevY }, lm.outline)) {
+          squad.y = prevY;
+        } else {
+          squad.x = prevX;
+          squad.y = prevY;
         }
       }
     }
